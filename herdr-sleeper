@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.69"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.70"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -3611,7 +3611,10 @@ def resolve_target(target: str, agents: list[dict], journal: dict,
         # presence names an unnamed session by its place (`mbp › ao › moshi`, name `-`): its tab label
         # is all a sender or AP_REPORT_TO has (macmini-prd-muc-02/efficiency msg 915eab7f, 2026-11-18:
         # ap's report to mbp/moshi was lost). Only the tab's single agent, never an ambiguous one.
-        live_agents = [a for a in agents if a.get("agent") and a.get("agent") != CLAIM_AGENT]
+        # An ask panel opens in its session's tab and is no recipient: counting it made every tab
+        # with an open ask ambiguous (macmini-prd-muc-01/kh-sent msg 256a4c97, 2026-11-24:
+        # `deliver macmini-prd-muc-02/mbeg-orch` matched wW:p1 and its ask panel wW:pQ).
+        live_agents = [a for a in agents if a.get("agent") and a.get("agent") not in (CLAIM_AGENT, ASK_AGENT)]
         places = ui_places(live_agents)
         by_label = [a for a in live_agents
                     if places.get(a["pane_id"], "").rsplit(PLACE_SEP, 1)[-1] == target]

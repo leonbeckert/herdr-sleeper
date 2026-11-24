@@ -11078,6 +11078,17 @@ def test_deliver_by_tab_label_refuses_two_agents_in_tabs_of_that_label(fake: Fak
     assert prompts(fake) == []
 
 
+def test_deliver_by_tab_label_ignores_the_tabs_ask_panel(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 2026-11-24 (macmini-prd-muc-01/kh-sent msg 256a4c97): mbeg-orch's tab held its pane and its
+    # open ask panel; `deliver macmini-prd-muc-02/mbeg-orch` refused as "2 live agents by tab label".
+    fake.agents = [agent(name=None), {**agent(pane="w1:p2", uuid="u2-session", name=None, terminal="t2"),
+                                      "agent": sleeper.ASK_AGENT, "agent_session": None}]
+    fake.tab_labels = {"w1:t1": "moshi"}
+    assert deliver(monkeypatch, "moshi") == 0
+    (call,) = prompts(fake)
+    assert call[2] == "w1:p1"
+
+
 def test_close_never_resolves_by_tab_label(fake: FakeHerdr) -> None:
     fake.agents = [agent(name=None)]
     fake.tab_labels = {"w1:t1": "moshi"}
