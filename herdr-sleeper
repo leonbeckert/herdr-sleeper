@@ -12246,6 +12246,11 @@ def prune_limited(data: dict, now: float) -> None:
             return float(v.get("at") or 0)
         return float(v or 0)  # type: ignore[arg-type]
     for key in LIMITED_KEYS:
+        if key == "inline":  # from the incident's end, recorded or not yet (incident_end); open ones stay
+            data[key] = {k: v for k, v in data[key].items() if isinstance(v, dict)
+                         and now - (incident_end(v, now) if incident_end(v, now) is not None else now)
+                         < LIMIT_KEEP_SECONDS}
+            continue
         data[key] = {k: v for k, v in data[key].items() if now - at(v) < LIMIT_KEEP_SECONDS}
 
 
@@ -13388,6 +13393,8 @@ def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> d
     reset, source = lim.reset, "text"
     if reset is None:
         reset, source = weekly_reset(slot, usage), "usage"
+    if reset is not None:  # a weekly reset lies within a week of the error (a late sighting's fallback may not)
+        reset = min(reset, lim.at + WEEK_SECONDS)
     if reset is not None and reset <= now:
         return None
     return {"uuid": (agent.get("agent_session") or {}).get("value"), "slot": slot, "reset": reset,
@@ -13402,8 +13409,8 @@ def incident_end(inc: dict, now: float) -> float | None:
     reset = inc.get("reset")
     if isinstance(reset, (int, float)) and reset <= now:
         ends.append(float(reset))
-    elif not isinstance(reset, (int, float)) and now - float(inc.get("at") or 0) >= WEEK_SECONDS:
-        ends.append(float(inc.get("at") or 0) + WEEK_SECONDS)  # reset unknown: a week after the first error
+    if now - float(inc.get("at") or 0) >= WEEK_SECONDS:  # a week after its first error at the latest, whatever
+        ends.append(float(inc.get("at") or 0) + WEEK_SECONDS)  # reset it was given (a late first sighting's fallback)
     return min(ends) if ends else None
 
 
@@ -13428,8 +13435,8 @@ def incident_over(inc: dict, agent: dict | None, now: float) -> str | None:
     after the error. A prompt is not recovery: each one at the limit draws a new error."""
     if isinstance(inc.get("reset"), (int, float)) and inc["reset"] <= now:
         return "reset passed"
-    if not isinstance(inc.get("reset"), (int, float)) and now - float(inc.get("at") or 0) >= WEEK_SECONDS:
-        return "a week passed (reset unknown)"  # the weekly window has turned over by then, whenever it does
+    if now - float(inc.get("at") or 0) >= WEEK_SECONDS:
+        return "a week passed"  # the weekly window has turned over by then, whatever reset it was given
     if agent is None or agent.get("agent") != "claude":
         return None  # asleep, or not reported: decided once it runs again, or at the reset
     present, _argv, pid = agent_process(agent["pane_id"], "claude")

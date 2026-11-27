@@ -12848,7 +12848,7 @@ def test_an_incident_with_no_reset_known_ends_a_week_after_its_first_error(
     ctx["clock"]["t"] = HIT + 7 * day + 60
     sleeper.watch_tick({}, sleeper.DEFAULTS)
     (inc,) = sleeper.read_limited()["inline"].values()
-    assert inc["retired_why"] == "a week passed (reset unknown)"
+    assert inc["retired_why"] == "a week passed"
     ctx["clock"]["t"] = HIT + 8 * day
     (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
         {"a": {"seven_day": {"used_percentage": 3, "resets_at": HIT + 12 * day}, "seen_at": HIT + 8 * day}}))
@@ -12860,3 +12860,21 @@ def test_an_incident_with_no_reset_known_ends_a_week_after_its_first_error(
     capsys.readouterr()
     assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
     assert "delivered msg m1 to a" in capsys.readouterr().out
+
+
+def test_every_incident_ends_a_week_after_its_first_error_and_is_kept_a_week_after_that(state: Path) -> None:
+    """Codex 01a21d75 round 8: the invariant, without a watcher tick in between. An incident ends at
+    the earliest of its retirement, its passed reset and its first error + 7 d; it is kept until that
+    end + 7 d; an open one is kept."""
+    day = 86400.0
+    late = {"uuid": UUID, "slot": "a", "at": 0.0, "reset": 12 * day}        # a late sighting's fallback reset
+    assert sleeper.open_incident(late, 6 * day) and not sleeper.open_incident(late, 7 * day)
+    assert sleeper.incident_end(late, 8 * day) == 7 * day
+    assert sleeper.incident_over(late, None, 7 * day) == "a week passed"
+    data = {k: {} for k in sleeper.LIMITED_KEYS}
+    data["inline"] = {"late": dict(late), "unknown": {"uuid": UUID, "slot": "a", "at": 0.0, "reset": None},
+                      "open": {"uuid": UUID, "slot": "b", "at": 5 * day, "reset": 9 * day}}
+    sleeper.prune_limited(data, 8 * day)                                  # never retired on disk: kept from their end
+    assert set(data["inline"]) == {"late", "unknown", "open"}
+    sleeper.prune_limited(data, 14 * day + 1)
+    assert set(data["inline"]) == {"open"}                                # ended day 7, gone after day 14; open stays
