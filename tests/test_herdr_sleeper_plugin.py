@@ -12798,3 +12798,33 @@ def test_a_week_old_limit_error_never_counts_again(fake: FakeHerdr, state: Path,
     capsys.readouterr()
     assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
     assert "delivered msg m1 to a" in capsys.readouterr().out
+
+
+def test_an_incident_is_kept_a_week_after_it_ended_not_after_its_first_error(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """Codex 01a21d75 round 6: a relay's later error belongs to the incident; pruning by the first
+    error forgot it while the later one was still under a week old."""
+    soon = "You've hit your weekly limit · resets soon"
+    day = 86400
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60), limit_line(HIT, soon))
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 100, "resets_at": HIT + 3 * day}, "seen_at": HIT}}))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    write_transcript(state, said(HIT - 60), limit_line(HIT, soon), said(HIT + 2 * day),
+                     limit_line(HIT + 2 * day + 1, soon, err="5ab1e00f"))
+    ctx["clock"]["t"] = HIT + 2 * day + 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)                          # the same incident
+    ctx["clock"]["t"] = HIT + 3 * day + 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)                          # its reset passed
+    ctx["clock"]["t"] = HIT + 8 * day
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 3, "resets_at": HIT + 10 * day}, "seen_at": HIT + 8 * day}}))
+    data = sleeper.read_limited()
+    sleeper.prune_limited(data, ctx["clock"]["t"])
+    sleeper.write_json(sleeper.LIMITED, data)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(inline_events()) == 1
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
+    assert "delivered msg m1 to a" in capsys.readouterr().out

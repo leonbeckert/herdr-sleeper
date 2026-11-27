@@ -12233,9 +12233,13 @@ def read_limited() -> dict:
 
 def prune_limited(data: dict, now: float) -> None:
     """Forget what is older than LIMIT_KEEP_SECONDS; a session's owed note counts from when it was
-    owed, not from the hit (an obligation made today on a week-old hit stays)."""
+    owed, not from the hit (an obligation made today on a week-old hit stays); an inline incident from
+    when it ended (every error it covered is no later than that, so the week cut in attribute_limit
+    takes over exactly when the record goes)."""
     def at(v: object) -> float:
         if isinstance(v, dict):
+            if isinstance(v.get("retired"), (int, float)):
+                return float(v["retired"])
             owed = v.get("owed")
             if isinstance(owed, dict) and isinstance(owed.get("since"), (int, float)):
                 return float(owed["since"])
