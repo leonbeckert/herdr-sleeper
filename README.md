@@ -1361,6 +1361,45 @@ machine and with `restart_outdated` off too (`answer_dialogs`, default on):
   window. Events: `dialog-answered`, `limit-wait`, `limit-continue`,
   `limit-all-used-up`, `unknown-dialog`.
 
+### The weekly limit as a transcript line (*v0.1.73*, B-493)
+
+Claude Code no longer stops at the menu above for a used-up weekly limit. It
+ends the turn on a line in the transcript (`You've hit your weekly limit ·
+resets Nov 27 at 6am (Europe/Berlin)`), and Herdr shows the session `idle`.
+Every message typed in afterwards draws one more such line. The watcher reads
+the last turn of every claude session that is not `working`:
+
+- The hit is the record, never the words: an `assistant` record with
+  `isApiErrorMessage`, `error: rate_limit`, `apiError: usage_limit_reached`
+  (or none) and model `<synthetic>`, whose text is the weekly limit's (the
+  five-hour and session limits are not this). It must end the last main-chain
+  turn, found by the same traversal auto-resume uses (`last_turn_end`, taken
+  out of `parse_stall`). Bookkeeping after it (turn duration, attachments,
+  titles, balanced queue operations, subagent records) is skipped. A prompt, a
+  local command, a reply or a prompt in Claude's own queue after it means not
+  limited, and a damaged last record means unknown.
+- The reset is the one the text names, read in its stated time zone. Without
+  one, it is the slot's `seven_day` reset from `usage.json`, never the fuller
+  window.
+- A hit counts for the claude process in the pane only when the error is
+  younger than that process (a restart since: never), and on the slot that
+  process runs on (the launcher's run record).
+- One incident per session, slot and reset goes into `limited.json`
+  (`inline`), with the first error's time, the pid and the slot (event
+  `limit-inline`, once). More relays at the limit, watcher restarts and later
+  ticks add nothing. It ends (`limit-inline-end`) when its reset passes, when
+  the session runs in a new process whose slot is another one, or when a real
+  reply follows the error. A new prompt is not recovery, and a process
+  restarted on the same slot keeps it open. Only an error after the end makes
+  a new incident.
+- `presence` shows `[limited until Fri 06:00 (slot a)]` (JSON: `limited`), and
+  the sidebar row a `limited` token. Herdr's own status stays `idle`.
+- A `deliver` that typed its message into such a session (the transcript as it
+  was before the message) answers, still with exit 0: `submitted msg … to x,
+  processing unconfirmed: x is at its weekly limit (slot a, resets Fri 06:00):
+  it acts once it moves or the limit resets`. No mail is held: holding it
+  would block the restart that frees the session.
+
 ### A Codex pane stuck after its turn (*v0.1.44*, B-485)
 
 Herdr takes a Codex pane's state from Codex's lifecycle hooks, and two screens

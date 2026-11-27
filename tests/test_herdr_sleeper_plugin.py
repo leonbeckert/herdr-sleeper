@@ -12446,3 +12446,201 @@ def test_limit_notices_answer_a_spool_machine_by_name(state: Path, tmp_path: Pat
     rec = {"from": "mbp/dev-mini-setup", "from_session": "40603f77-21a6-4a16-9f2b-77a87efbc665"}
     assert sleeper.mail_target(rec, UUID) == "mbp/dev-mini-setup"
     assert sleeper.mail_target(dict(rec, **{"from": "mini1/x"}), UUID) == "mini1/40603f77-21a6-4a16-9f2b-77a87efbc665"
+
+
+# ------------------------------------------------- B-493: the weekly limit as a transcript line
+
+BERLIN = sleeper.dt.timezone(sleeper.dt.timedelta(hours=1))   # November: CET, no DST
+HIT = sleeper.dt.datetime(2026, 11, 24, 10, 0, tzinfo=BERLIN).timestamp()
+RESET = sleeper.dt.datetime(2026, 11, 27, 6, 0, tzinfo=BERLIN).timestamp()
+WEEKLY = "You've hit your weekly limit · resets Nov 27 at 6am (Europe/Berlin)"
+
+
+def limit_line(t: float, text: str = WEEKLY, err: str = "5ab1e001", **fields: Any) -> str:
+    """The inline limit record as Claude Code 2.1.306-2.1.330 writes it."""
+    rec = {"type": "assistant", "isApiErrorMessage": True, "error": "rate_limit", "apiError": "usage_limit_reached",
+           "apiErrorStatus": 429, "timestamp": _at(t), "version": "2.1.330",
+           "uuid": f"{err}-0000-4000-8000-000000000000",
+           "message": {"model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": text}]}}
+    rec.update(fields)
+    return _line(**rec)
+
+
+def turn_duration(t: float) -> str:
+    return _line(type="system", subtype="turn_duration", timestamp=_at(t), durationMs=1200)
+
+
+def test_inline_reset_reads_the_stated_zone_and_year() -> None:
+    assert sleeper.inline_reset(WEEKLY, HIT) == RESET
+    dec = sleeper.dt.datetime(2026, 12, 30, 9, 0, tzinfo=BERLIN).timestamp()
+    jan = sleeper.dt.datetime(2027, 1, 2, 0, 0, tzinfo=BERLIN).timestamp()
+    assert sleeper.inline_reset("You've hit your weekly limit · resets Jan 2 at 12am (Europe/Berlin)", dec) == jan
+    pm = sleeper.dt.datetime(2026, 11, 27, 18, 30, tzinfo=BERLIN).timestamp()
+    assert sleeper.inline_reset("… resets Nov 27 at 6:30pm (Europe/Berlin)", HIT) == pm
+    utc = sleeper.dt.datetime(2026, 11, 27, 6, 0, tzinfo=sleeper.dt.timezone.utc).timestamp()
+    assert sleeper.inline_reset("… resets Nov 27 at 6am (UTC)", HIT) == utc
+    for bad in ("… resets 8:10pm (Europe/Berlin)", "… resets Nov 27 at 6am (Mars/Olympus)",
+                "… resets Nov 31 at 6am (Europe/Berlin)", "… resets Nov 27 at 13pm (Europe/Berlin)", "no reset"):
+        assert sleeper.inline_reset(bad, HIT) is None
+
+
+def test_inline_limit_is_the_last_turn_ending_on_the_record(state: Path) -> None:
+    def read(*lines: str) -> Any:
+        write_transcript(state, *lines)
+        sleeper.LIMIT_CACHE.clear()
+        return sleeper.inline_limit(UUID)
+    lim = read(said(HIT - 60, "deploy it"), limit_line(HIT), turn_duration(HIT + 1),
+               _line(type="attachment", timestamp=_at(HIT + 1)), _line(type="custom-title", customTitle="x"))
+    assert lim.state == "limited" and lim.at == HIT and lim.reset == RESET and lim.err.startswith("5ab1e001")
+    # a relay typed in at the limit draws one more record: still limited, the newest record
+    lim = read(said(HIT - 60), limit_line(HIT), said(HIT + 600, "[relayed from x]"), limit_line(HIT + 601, err="5ab1e002"))
+    assert lim.state == "limited" and lim.at == HIT + 601
+    assert read(said(HIT - 60), limit_line(HIT), said(HIT + 600, "go on")) == sleeper.InlineLimit("none", why="prompt")
+    assert read(said(HIT - 60), limit_line(HIT), replied(HIT + 600)).why == "reply"
+    assert read(said(HIT - 60), limit_line(HIT),
+                _line(type="system", subtype="local_command", timestamp=_at(HIT + 9))).why == "local command"
+    assert read(said(HIT - 60), limit_line(HIT),
+                _line(type="queue-operation", operation="enqueue", timestamp=_at(HIT + 9))).why == "queued prompt"
+    assert read(said(HIT - 60), limit_line(HIT), '{"type": "user", "mess').state == "unknown"   # half written
+    # the other inline limits, a quoted line, a subagent's record: not the weekly limit of this session
+    assert read(said(HIT - 60), limit_line(HIT, "You've hit your session limit · resets 8:10pm (Europe/Berlin)")
+                ).why == "another error"
+    assert read(said(HIT - 60, WEEKLY), replied(HIT, WEEKLY)).state == "none"            # the words alone
+    assert read(said(HIT - 60, WEEKLY + " usage_limit_reached"), replied(HIT, WEEKLY)).why == "reply"
+    assert read(said(HIT - 60), limit_line(HIT, WEEKLY, message={"model": "claude-opus-5-5", "content": [
+        {"type": "text", "text": WEEKLY}]})).why == "another error"
+    assert read(said(HIT - 60), replied(HIT - 30), limit_line(HIT, isSidechain=True)).why == "reply"
+    assert read(said(HIT - 60), api_error(HIT)).state == "none"                          # ENOTFOUND
+    assert read(said(HIT - 60), limit_line(HIT, apiError="connection_failed")).why == "another error"
+    # no limit record near the end: answered without a parse
+    assert read(said(HIT - 60), replied(HIT)).why == "no limit record near the end"
+    assert sleeper.inline_limit(UUID, full=True).why == "reply"
+
+
+def inline_setup(fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                 *lines: str) -> dict[str, float]:
+    """A claude on slot a (pid 101, started an hour before the hit) whose last turn hit the weekly
+    limit; slot b active, both used up (stage 1 records and shows, it moves nothing)."""
+    write_transcript(state, *(lines or (said(HIT - 60, "deploy it"), limit_line(HIT), turn_duration(HIT + 1))))
+    accounts(tmp_path, "b", {101: "a"}, written=HIT - 3600)
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {s: {"seven_day": {"used_percentage": 100, "resets_at": RESET}, "seen_at": HIT} for s in ("a", "b")}))
+    starts = {101: HIT - 3600}
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: starts.get(pid))
+    clock = {"t": HIT + 60}
+    monkeypatch.setattr(sleeper.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(sleeper, "LIMIT_CACHE", {})
+    monkeypatch.setattr(sleeper, "LIMIT_TOKENS", {})
+    return {"clock": clock, "starts": starts}  # type: ignore[dict-item]
+
+
+def limit_tokens(fake: FakeHerdr) -> list[tuple]:
+    return [c[2:] for c in fake.calls if c[:2] == ("pane", "report-metadata") and sleeper.LIMIT_SOURCE in c]
+
+
+def inline_events(what: str = "limit-inline") -> list[dict]:
+    return [r for r in (json.loads(l) for l in sleeper.EVENTS.read_text().splitlines()) if r["event"] == what] \
+        if sleeper.EVENTS.exists() else []
+
+
+def test_an_inline_limit_is_recorded_once_shown_and_survives_relays_and_restarts(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    (key, inc), = sleeper.read_limited()["inline"].items()
+    assert key == f"{UUID}:a:{int(RESET)}" and inc["at"] == HIT and inc["reset"] == RESET
+    assert inc["reset_from"] == "text" and inc["slot"] == "a" and inc["pid"] == 101
+    assert len(inline_events()) == 1
+    (token,) = limit_tokens(fake)
+    assert token[0] == "w1:p1" and token[-1].startswith("limited=until ") and "(slot a)" in token[-1]
+    for i in range(3):   # relays typed in: each draws a new error record, still the same incident
+        ctx["clock"]["t"] += 120
+        write_transcript(state, said(HIT - 60), limit_line(HIT), said(ctx["clock"]["t"] - 5, "[relayed]"),
+                         limit_line(ctx["clock"]["t"] - 4, err=f"5ab1e00{i + 2}"))
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+    sleeper.LIMIT_CACHE.clear()  # a watcher restart: memory gone, the record on disk
+    sleeper.LIMIT_TOKENS.clear()
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    data = sleeper.read_limited()["inline"]
+    assert list(data) == [key] and data[key]["at"] == HIT and len(inline_events()) == 1
+    assert len(limit_tokens(fake)) == 2       # shown again after the restart, not on every tick
+    row = next(r for r in sleeper.presence_rows() if r["session"] == UUID)
+    assert row["limited"].startswith("until ") and row["limited"].endswith("(slot a)") and row["state"] == "idle"
+    monkeypatch.setattr(sleeper, "heal_watcher", lambda: None)
+    sleeper.cmd_presence(types.SimpleNamespace(json=False, all=False))
+    assert "[limited until " in capsys.readouterr().out
+
+
+def test_an_inline_limit_is_never_attributed_to_a_newer_process(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    ctx["starts"][101] = HIT + 30         # restarted after the error: the error is the old process's
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert sleeper.read_limited()["inline"] == {} and limit_tokens(fake) == []
+    ctx["clock"]["t"] = RESET + 60        # ... and once the reset passed, no record is limited
+    ctx["starts"][101] = HIT - 3600
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert sleeper.read_limited()["inline"] == {}
+
+
+def test_the_reset_falls_back_to_the_slots_seven_day_reset(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60),
+                 limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    usage = {"a": {"five_hour": {"used_percentage": 100, "resets_at": HIT + 600},
+                   "seven_day": {"used_percentage": 100, "resets_at": RESET + 7}}}
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["reset"] == RESET + 7 and inc["reset_from"] == "usage"   # the weekly window, not the fuller one
+
+
+@pytest.mark.parametrize("how", ["reset", "moved", "reply", "same slot", "prompt"])
+def test_an_inline_limit_ends_only_at_a_recovery_boundary(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(sleeper.read_limited()["inline"]) == 1
+    if how == "reset":
+        ctx["clock"]["t"] = RESET + 1
+    elif how in ("moved", "same slot"):   # a new process (pid 102), its slot from the launcher's record
+        fake.agents[0]["pid_hint"] = 102
+        ctx["starts"][102] = HIT + 300
+        accounts(tmp_path, "b", {102: "b" if how == "moved" else "a"}, written=HIT + 300)
+    elif how == "reply":
+        write_transcript(state, said(HIT - 60), limit_line(HIT), said(HIT + 100), replied(HIT + 110))
+    else:                                 # a prompt typed in, its error not written yet
+        write_transcript(state, said(HIT - 60), limit_line(HIT), said(HIT + 100, "[relayed]"))
+    ctx["clock"]["t"] += 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    (inc,) = sleeper.read_limited()["inline"].values()
+    ended = {"reset": "reset passed", "moved": "runs on slot b", "reply": "a reply followed"}
+    assert inc.get("retired_why") == ended.get(how)
+    if how in ended:
+        assert limit_tokens(fake)[-1][-2:] == ("--clear-token", sleeper.LIMIT_TOKEN)
+        assert inline_events("limit-inline-end")[0]["why"] == ended[how]
+        assert next(r for r in sleeper.presence_rows() if r["session"] == UUID)["limited"] is None
+    if how == "reply":   # a new error after the end is a new incident, the old one stays ended
+        ctx["clock"]["t"] += 60
+        write_transcript(state, said(HIT - 60), limit_line(HIT), said(HIT + 100), replied(HIT + 110),
+                         said(ctx["clock"]["t"] - 5), limit_line(ctx["clock"]["t"] - 4, err="5ab1e009"))
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+        (inc,) = sleeper.read_limited()["inline"].values()
+        assert not inc.get("retired") and inc["at"] == ctx["clock"]["t"] - 4 and len(inline_events()) == 2
+
+
+def test_deliver_to_a_session_at_its_weekly_limit_says_so(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch,
+                                                          capsys: pytest.CaptureFixture[str]) -> None:
+    inline_setup(fake, state, tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="the inventory, tonight", msg_id="inv") == 0   # read fresh, no tick yet
+    out = capsys.readouterr().out
+    assert "submitted msg inv to a, processing unconfirmed: a is at its weekly limit (slot a, resets " in out
+    assert "it acts once it moves or the limit resets" in out and "delivered msg" not in out
+    assert any(c[:2] == ("agent", "prompt") and "the inventory, tonight" in c[3] for c in fake.calls)  # typed in
+    write_transcript(state, said(HIT - 60), replied(HIT))
+    sleeper.LIMIT_CACHE.clear()
+    assert deliver(monkeypatch, "a", body="next", msg_id="nx") == 0
+    assert "delivered msg nx to a" in capsys.readouterr().out

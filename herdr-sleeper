@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.72"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.73"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -3852,6 +3852,10 @@ def finish_delivery(uuid: str, msg_id: str, sender: str, from_pane: str | None,
     if refusal or not target:
         note_mail_hold(uuid, refusal or NO_LIVE_AGENT)
         return 3, f"queued msg {msg_id} for {name}: not ready yet ({refusal}); typed in when it is"
+    try:  # read before typing: the message itself becomes the transcript's last turn
+        limit = session_limit(target, uuid, time.time())
+    except (SleeperError, OSError):
+        limit = None
     try:
         sent, refusal = type_mail(target["pane_id"], uuid, name)
     except SleeperError as exc:
@@ -3861,6 +3865,11 @@ def finish_delivery(uuid: str, msg_id: str, sender: str, from_pane: str | None,
     if refusal:
         note_mail_hold(uuid, refusal)
     mine = not pending_mail(uuid) if msg_id == QUEUED_ANY else msg_id in sent
+    if mine and limit is not None:  # typed in, but it ends at the limit until the session moves (B-493)
+        return 0, (f"submitted msg {msg_id} to {name}" + (" (woke it)" if woke else "")
+                   + f", processing unconfirmed: {name} is at its weekly limit (slot {limit.get('slot') or '?'}, "
+                   f"{'resets ' + reset_label(limit.get('reset')) if limit.get('reset') else 'reset unknown'}): "
+                   "it acts once it moves or the limit resets")
     if mine:
         return 0, f"delivered msg {msg_id} to {name}" + (" (woke it)" if woke else "")
     why = refusal or "the agent went busy"
@@ -9825,9 +9834,11 @@ def presence_rows() -> list[dict]:
                      "session": e["uuid"], "slept_at": e.get("slept_at"),
                      "insomnia": insomnia_label(claims[e["uuid"]]) if e["uuid"] in claims else None})
     now = time.time()
+    limits = open_incidents(read_limited(), now)
     for r in rows:
         r["spawned_by"] = spawners.get(r["session"])
         r["closing"] = self_close_label(closing.get(r["session"]))
+        r["limited"] = limit_label(limits[r["session"]][1]) if r["session"] in limits else None
         r.update(mail_summary(r["session"], now))
     return rows
 
@@ -9872,8 +9883,9 @@ def cmd_presence(args: argparse.Namespace) -> int:
         since = f" since {r['slept_at']}" if r.get("slept_at") else ""
         awake = f"  [insomnia: {r['insomnia']}]" if r.get("insomnia") else ""
         closing = f"  [closing: {r['closing']}]" if r.get("closing") else ""
+        limited = f"  [limited {r['limited']}]" if r.get("limited") else ""
         print(f"{r['state']:14} {where + str(r['name'] or '-') + alias:40} {ui_place(r):44} {r['pane']:16} "
-              f"{r['kind'] or '-':9} {r['cwd'] or ''}{since}{awake}{closing}{mail_tag(r)}")
+              f"{r['kind'] or '-':9} {r['cwd'] or ''}{since}{awake}{closing}{limited}{mail_tag(r)}")
     print(f"message any of them: echo TEXT | herdr-sleeper deliver {'<machine>/' if every else ''}<name> "
           "--from <you>  (wakes a sleeper)")
     print("to the owner, name a session by its place (machine › workspace › tab, as Herdr shows it), "
@@ -12046,9 +12058,10 @@ def restart_agent(agent: dict, since: float | None, window: float, old: str, new
 # onto the active slot when that one has room, and tells the session to go on. Anything else on
 # a blocked screen is left alone (an `unknown-dialog` event).
 
-LIMITED = STATE_DIR / "limited.json"   # {"sessions": {uuid: {slot, at, pane, name}}, "hits": {slot: at},
+LIMITED = STATE_DIR / "limited.json"   # {"sessions": {uuid: {slot, at, pane, name, owed?}}, "hits": {slot: at},
                                        #  "levels": {slot: {at, used, reset, early}}, "early": {slot: at},
-                                       #  "notes": {key: at}}
+                                       #  "notes": {key: at}, "inline": {"uuid:slot:reset": incident}}
+LIMITED_KEYS = ("sessions", "hits", "levels", "early", "notes", "inline")
 USED_UP_PERCENT = 95.0                 # claude-account's USED_UP: a slot at or above this has no room
 EARLY_RESET_PERCENT = 50.0             # a reading after a hit below this, and well below the slot's
 EARLY_RESET_DROP = 25.0                # reading at the hit (this many points, or half of it), is an early reset
@@ -12211,7 +12224,7 @@ def read_limited() -> dict:
         data = read_json(LIMITED)
     except SleeperError:
         data = {}
-    for key in ("sessions", "hits", "levels", "early", "notes"):
+    for key in LIMITED_KEYS:
         if not isinstance(data.get(key), dict):
             data[key] = {}
     return data
@@ -12227,7 +12240,7 @@ def prune_limited(data: dict, now: float) -> None:
                 return float(owed["since"])
             return float(v.get("at") or 0)
         return float(v or 0)  # type: ignore[arg-type]
-    for key in ("sessions", "hits", "levels", "early", "notes"):
+    for key in LIMITED_KEYS:
         data[key] = {k: v for k, v in data[key].items() if now - at(v) < LIMIT_KEEP_SECONDS}
 
 
@@ -13092,27 +13105,29 @@ def _tool_result(rec: dict) -> bool:
     return isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
 
 
-def parse_stall(lines: list[bytes], truncated: bool) -> dict | None:
-    """What a transcript tail says about its last turn, independent of the clock: None unless the
-    last main-chain record that counts is an API error; else that record, the auto-resume notes
-    typed in before it ([(time, class of the error each answered)]), how many of them belong to its
-    chain, whether the tail was cut, and the oldest time in it."""
+def last_turn_end(lines: list[bytes], truncated: bool) -> tuple[str, int | None, str]:
+    """How a transcript tail's last main-chain turn ended: ("error", index of its API error record,
+    ""), ("none", None, why: a prompt, a local command, a reply, a prompt waiting in Claude's own
+    queue, no error at all) or ("unknown", None, why: a half-written or damaged record, a queue the
+    cut tail cannot balance). Trailing bookkeeping (meta and system records, summaries, titles,
+    attachments, balanced queue operations, subagent records) is skipped. Shared by auto-resume
+    (parse_stall) and the inline usage limit (inline_limit)."""
     error_at: int | None = None
     closed = 0  # dequeue/remove records seen below: each closes one enqueue above it
     for idx in range(len(lines) - 1, -1, -1):
         rec = _json_record(lines[idx])
         if rec is None and lines[idx].strip() and not (idx == 0 and truncated):
-            return None  # a half-written or damaged record may be the prompt that followed: unknown
+            return "unknown", None, "a damaged record"  # it may be the prompt that followed
         if rec is None or rec.get("isSidechain"):
             continue
         kind = rec.get("type")
         if kind == "user":
             if rec.get("isMeta"):
                 continue
-            return None  # a prompt, an interrupt, a slash command, a notification, a relayed message
+            return "none", None, "prompt"  # a prompt, an interrupt, a slash command, a notification, a relayed message
         if kind == "system":
             if rec.get("subtype") == "local_command":
-                return None  # /login, /restart …
+                return "none", None, "local command"  # /login, /restart …
             continue
         if kind == "queue-operation":
             op = rec.get("operation")
@@ -13122,19 +13137,19 @@ def parse_stall(lines: list[bytes], truncated: bool) -> dict | None:
             if op == "enqueue" and closed:
                 closed -= 1
                 continue
-            return None  # a prompt waits in Claude's own queue (or an operation we do not know)
+            return "none", None, "queued prompt"  # a prompt waits in Claude's own queue (or an unknown operation)
         if kind == "assistant":
             if not rec.get("isApiErrorMessage"):
-                return None  # a real reply
+                return "none", None, "reply"
             error_at = idx
             break
         # summary, agent-name, custom-title, attachment, api-request …: no turn of their own
     if error_at is None:
-        return None
+        return "none", None, "no error"
     for idx in range(error_at - 1, -1, -1):  # back to the turn's prompt: a prompt queued in it, never taken
         rec = _json_record(lines[idx])
         if rec is None and lines[idx].strip() and not (idx == 0 and truncated):
-            return None
+            return "unknown", None, "a damaged record"
         if rec is None or rec.get("isSidechain"):
             continue
         if rec.get("type") == "user" and not rec.get("isMeta") and not _tool_result(rec):
@@ -13146,10 +13161,21 @@ def parse_stall(lines: list[bytes], truncated: bool) -> dict | None:
             elif op == "enqueue" and closed:
                 closed -= 1
             else:
-                return None
+                return "none", None, "queued prompt"
     else:
         if truncated:
-            return None  # the turn began before the tail: its queue cannot be balanced
+            return "unknown", None, "the turn began before the tail"  # its queue cannot be balanced
+    return "error", error_at, ""
+
+
+def parse_stall(lines: list[bytes], truncated: bool) -> dict | None:
+    """What a transcript tail says about its last turn, independent of the clock: None unless the
+    last main-chain record that counts is an API error (last_turn_end); else that record, the
+    auto-resume notes typed in before it ([(time, class of the error each answered)]), how many of
+    them belong to its chain, whether the tail was cut, and the oldest time in it."""
+    end, error_at, _why = last_turn_end(lines, truncated)
+    if end != "error" or error_at is None:
+        return None
     notes: list[tuple[float | None, str | None]] = []
     waiting: list[int] = []   # indexes into notes whose error (further up) is not found yet
     chain, chain_open = 0, True
@@ -13181,6 +13207,286 @@ def parse_stall(lines: list[bytes], truncated: bool) -> dict | None:
     # a cut tail with no prompt before the notes may hide earlier notes of the chain: unknown (spent)
     return {"error": _json_record(lines[error_at]), "notes": notes,
             "chain": None if truncated and chain_open else chain, "truncated": truncated, "oldest": oldest}
+
+
+
+# ------------------------------------------------- the inline weekly limit (B-493)
+#
+# Claude Code no longer stops at the limit menu for a used-up weekly limit: it ends the turn on a
+# synthetic assistant record (`isApiErrorMessage`, `error: rate_limit`, `apiError:
+# usage_limit_reached`, model `<synthetic>`) whose text names the reset, and the session sits
+# idle. Every prompt typed in afterwards (a relayed message) draws one more such record. The
+# watcher reads the last turn of each idle claude session (last_turn_end, the traversal
+# auto-resume uses), attributes a hit to the process that made it (never to a newer one), and
+# records one incident per (session, slot, weekly reset) in limited.json `inline`. An incident
+# ends at its reset, once the session runs on another slot (a new process, its slot verified), or
+# once a real reply follows; a new prompt is not recovery. It shows in presence and as a sidebar
+# token, and a delivery to such a session says so.
+
+INLINE_LIMIT_TEXT = re.compile(r"You've hit your weekly limit\b")
+INLINE_RESET_RE = re.compile(r"\bresets (?P<mon>[A-Z][a-z]{2}) (?P<day>\d{1,2}) at (?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?"
+                             r"\s*(?P<ampm>am|pm)\s*\((?P<tz>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2})\)")
+MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                                      "Dec"), 1)}
+INLINE_TAIL_PEEK = 64 * 1024        # a session whose last 64 KiB hold no limit record is not at one
+INLINE_MARK = b"usage_limit_reached"  # ... nor without this (2.1.29x-2.1.33x: every inline limit record has it)
+INLINE_MARK_OLD = b'"rate_limit"'
+LIMIT_CACHE: dict[str, tuple] = {}  # transcript path -> ((size, mtime_ns), InlineLimit)
+LIMIT_SOURCE = "herdr-sleeper-limit"  # its own metadata source, like insomnia's
+LIMIT_TOKEN = "limited"
+LIMIT_TOKENS: dict[str, tuple[str, object, str]] = {}  # session -> (pane, terminal, text) shown (watcher memory)
+
+
+class InlineLimit(NamedTuple):
+    state: str               # "limited" | "none" | "unknown"
+    err: str | None = None   # the error record's uuid
+    at: float | None = None  # its time
+    reset: float | None = None  # the reset its text names; None: not readable (the caller falls back)
+    why: str = ""            # what ended the turn otherwise, or why it is unknown
+
+
+def is_inline_limit(rec: dict) -> bool:
+    """The weekly-limit record by its structure, and its text only as the kind of limit: the same
+    words in a prompt or a reply never count."""
+    msg = rec.get("message")
+    return (rec.get("type") == "assistant" and rec.get("isApiErrorMessage") is True
+            and rec.get("error") == "rate_limit" and rec.get("apiError") in (None, "usage_limit_reached")
+            and isinstance(msg, dict) and msg.get("model") == "<synthetic>"
+            and INLINE_LIMIT_TEXT.match(record_text(rec).lstrip()) is not None)
+
+
+def inline_reset(text: str, at: float) -> float | None:
+    """The reset a limit record's text names (`resets Nov 27 at 6am (Europe/Berlin)`), read in its
+    stated time zone and in the year that puts it after the record. None: not readable."""
+    m = INLINE_RESET_RE.search(text)
+    if m is None or m["mon"] not in MONTHS:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(m["tz"])
+        hour = int(m["hour"])
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if m["ampm"] == "pm" else 0)
+        year = dt.datetime.fromtimestamp(at, tz).year
+        for y in (year, year + 1):
+            when = dt.datetime(y, MONTHS[m["mon"]], int(m["day"]), hour, int(m["minute"] or 0), tzinfo=tz).timestamp()
+            if when > at - 3600:  # a reset lies after the record that names it
+                return when
+    except Exception:  # an unknown zone, a day that does not exist: not readable
+        return None
+    return None
+
+
+def inline_limit(uuid: str, full: bool = False) -> InlineLimit:
+    """Whether the session's last turn ended at the weekly limit (see the section comment). Without
+    full, a transcript whose last 64 KiB hold no limit record is `none` without parsing (the watcher
+    asks this for every idle session each tick); full parses the tail whatever it holds (an open
+    incident: did a reply follow?). Cached by (size, mtime_ns)."""
+    path = transcript_for(uuid)
+    if path is None:
+        return InlineLimit("unknown", why="no transcript")
+    try:
+        st = path.stat()
+        key = (st.st_size, st.st_mtime_ns, full)
+        hit = LIMIT_CACHE.get(str(path))
+        if hit and hit[0] == key:
+            return hit[1]
+        with path.open("rb") as fh:
+            if not full:
+                fh.seek(max(0, st.st_size - INLINE_TAIL_PEEK))
+                peek = fh.read()
+                if INLINE_MARK not in peek and INLINE_MARK_OLD not in peek:
+                    result = InlineLimit("none", why="no limit record near the end")
+                    LIMIT_CACHE[str(path)] = (key, result)
+                    return result
+            start = max(0, st.st_size - TRANSCRIPT_TAIL_BYTES)
+            fh.seek(start)
+            tail = fh.read()
+    except OSError:
+        return InlineLimit("unknown", why="transcript unreadable")
+    lines = tail.splitlines()
+    end, idx, why = last_turn_end(lines, start > 0)
+    if end != "error" or idx is None:
+        result = InlineLimit(end, why=why)
+    else:
+        rec = _json_record(lines[idx]) or {}
+        at = _stamp(rec.get("timestamp"))
+        if not is_inline_limit(rec):
+            result = InlineLimit("none", why="another error")
+        elif at is None:
+            result = InlineLimit("unknown", why="the limit record has no time")
+        else:
+            result = InlineLimit("limited", str(rec.get("uuid") or "")[:36] or None, at,
+                                 inline_reset(record_text(rec), at))
+    if len(LIMIT_CACHE) > 512:
+        LIMIT_CACHE.clear()
+    LIMIT_CACHE[str(path)] = (key, result)
+    return result
+
+
+def weekly_reset(slot: str, usage: dict) -> float | None:
+    """The slot's seven_day reset from usage.json (the fallback when the text names none)."""
+    w = (usage.get(slot) or {}).get("seven_day")
+    reset = w.get("resets_at") if isinstance(w, dict) else None
+    return float(reset) if isinstance(reset, (int, float)) else None
+
+
+def open_incident(inc: object, now: float) -> bool:
+    return (isinstance(inc, dict) and not inc.get("retired")
+            and not (isinstance(inc.get("reset"), (int, float)) and inc["reset"] <= now))
+
+
+def open_incidents(data: dict, now: float) -> dict[str, tuple[str, dict]]:
+    """session -> (key, incident) for every open inline-limit incident (the newest per session)."""
+    out: dict[str, tuple[str, dict]] = {}
+    for key, inc in data["inline"].items():
+        if open_incident(inc, now) and valid_session_id(inc.get("uuid")):
+            prev = out.get(inc["uuid"])
+            if prev is None or float(inc.get("at") or 0) > float(prev[1].get("at") or 0):
+                out[inc["uuid"]] = (key, inc)
+    return out
+
+
+def reset_label(reset: object) -> str:
+    if not isinstance(reset, (int, float)):
+        return "reset unknown"
+    return dt.datetime.fromtimestamp(reset).strftime("%a %H:%M")
+
+
+def limit_label(inc: dict) -> str:
+    """`until Fri 06:00 (slot a)`: presence's and the sidebar's words for an open incident."""
+    until = "until " + reset_label(inc.get("reset")) if isinstance(inc.get("reset"), (int, float)) else "reset unknown"
+    return f"{until} (slot {inc.get('slot') or '?'})"
+
+
+def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> dict | None:
+    """The incident a `limited` reading makes for the agent's current process, or None: the error is
+    older than the process (a restart since: never attributed to a newer one), the process or its
+    slot is unknown, or the reset has passed."""
+    if lim.state != "limited" or lim.at is None:
+        return None
+    present, _argv, pid = agent_process(agent["pane_id"], "claude")
+    if present is not True or not isinstance(pid, int):
+        return None
+    start = process_start(pid)
+    if start is None or lim.at < start - 2:  # lstart has one-second resolution
+        return None
+    slot = session_account(pid)
+    if slot is None:
+        return None
+    reset, source = lim.reset, "text"
+    if reset is None:
+        reset, source = weekly_reset(slot, usage), "usage"
+    if reset is not None and reset <= now:
+        return None
+    return {"uuid": (agent.get("agent_session") or {}).get("value"), "slot": slot, "reset": reset,
+            "reset_from": source if reset is not None else None, "at": lim.at, "err": lim.err, "pid": pid,
+            "pid_start": start, "pane": agent["pane_id"], "name": agent.get("name"), "seen": now}
+
+
+def incident_over(inc: dict, agent: dict | None, now: float) -> str | None:
+    """Why an open incident ends now, or None: its reset passed, the session runs on another slot (a
+    new process whose slot is verified; a pending or delegated wake is not), or a real reply came
+    after the error. A prompt is not recovery: each one at the limit draws a new error."""
+    if isinstance(inc.get("reset"), (int, float)) and inc["reset"] <= now:
+        return "reset passed"
+    if agent is None or agent.get("agent") != "claude":
+        return None  # asleep, or not reported: decided once it runs again, or at the reset
+    present, _argv, pid = agent_process(agent["pane_id"], "claude")
+    if present is True and isinstance(pid, int):
+        start = process_start(pid)
+        if start is not None and (pid != inc.get("pid") or abs(start - float(inc.get("pid_start") or 0)) > 2):
+            slot = session_account(pid)
+            if slot is not None and slot != inc.get("slot"):
+                return f"runs on slot {slot}"
+    lim = inline_limit(str(inc["uuid"]), full=True)
+    if lim.state == "none" and lim.why == "reply":
+        return "a reply followed"
+    return None
+
+
+def report_limit_token(pane: str, text: str | None) -> None:
+    """Show (text) or clear (None) the limit in the pane's sidebar row. Best effort: display only."""
+    with contextlib.suppress(SleeperError):
+        if text is None:
+            herdr("pane", "report-metadata", pane, "--source", LIMIT_SOURCE, "--clear-token", LIMIT_TOKEN, check=False)
+        else:
+            herdr("pane", "report-metadata", pane, "--source", LIMIT_SOURCE,
+                  "--token", f"{LIMIT_TOKEN}={text[:40]}", check=False)
+
+
+def tend_inline_limits(agents: list[dict], config: dict, now: float) -> list[tuple[str, dict, dict]]:
+    """Watcher, under the lock: end incidents that are over, record new ones (one per session, slot
+    and reset, with the first error's time; across ticks, relays and watcher restarts), keep the
+    sidebar token. Returns the incidents recorded in this tick as (key, incident, agent)."""
+    data = read_limited()
+    usage: dict | None = None
+    by_uuid = {(a.get("agent_session") or {}).get("value"): a for a in agents if a.get("agent") == "claude"}
+    changed = False
+    for key, inc in data["inline"].items():
+        if not isinstance(inc, dict) or inc.get("retired"):
+            continue
+        why = incident_over(inc, by_uuid.get(inc.get("uuid")), now)
+        if why:
+            inc["retired"], inc["retired_why"] = now, why
+            changed = True
+            event("limit-inline-end", uuid=inc.get("uuid"), name=inc.get("name"), slot=inc.get("slot"), why=why)
+    current = open_incidents(data, now)
+    new: list[tuple[str, dict, dict]] = []
+    for uuid, agent in by_uuid.items():
+        if not valid_session_id(uuid) or uuid in current or agent.get("agent_status") == "working":
+            continue
+        lim = inline_limit(str(uuid))
+        if lim.state != "limited":
+            continue
+        if usage is None:
+            usage = read_usage()
+        inc = attribute_limit(agent, lim, usage, now)
+        if inc is None:
+            continue
+        key = f"{uuid}:{inc['slot']}:{int(inc['reset']) if inc['reset'] is not None else 'unknown'}"
+        old = data["inline"].get(key)
+        if isinstance(old, dict) and float(old.get("retired") or 0) >= lim.at:
+            continue  # this error was there before the incident ended: only a newer one is a new incident
+        data["inline"][key] = inc
+        current[str(uuid)] = (key, inc)
+        new.append((key, inc, agent))
+        changed = True
+        event("limit-inline", uuid=uuid, pane=agent["pane_id"], name=agent.get("name"), slot=inc["slot"],
+              reset=inc["reset"], reset_from=inc["reset_from"], at=inc["at"], err=(inc["err"] or "")[:8])
+        say(f"{agent['pane_id']} ({agent.get('name') or '-'}) is at its weekly limit on slot {inc['slot']} "
+            f"({reset_label(inc['reset'])})")
+    if changed:
+        prune_limited(data, now)
+        write_json(LIMITED, data)
+    for uuid, (pane, _term, _text) in list(LIMIT_TOKENS.items()):
+        agent = by_uuid.get(uuid)
+        if uuid not in current or agent is None or agent["pane_id"] != pane:
+            LIMIT_TOKENS.pop(uuid, None)
+            report_limit_token(pane, None)
+    for uuid, (_key, inc) in current.items():
+        agent = by_uuid.get(uuid)
+        if agent is None:
+            continue
+        shown = (agent["pane_id"], agent.get("terminal_id"), limit_label(inc))
+        if LIMIT_TOKENS.get(uuid) != shown:
+            LIMIT_TOKENS[uuid] = shown
+            report_limit_token(agent["pane_id"], limit_label(inc))
+    return new
+
+
+def session_limit(agent: dict | None, uuid: str, now: float) -> dict | None:
+    """The weekly limit a delivery's target is at right now: its open incident, else a fresh reading
+    attributed to its process (the watcher may not have ticked since). None: not at one, or unknown."""
+    data = read_limited()
+    hit = open_incidents(data, now).get(uuid)
+    if hit is not None:
+        return hit[1]
+    if agent is None or agent.get("agent") != "claude":
+        return None
+    lim = inline_limit(uuid)
+    return attribute_limit(agent, lim, read_usage(), now) if lim.state == "limited" else None
 
 
 def stalled_turn(uuid: str, now: float) -> Stall | None:
@@ -13837,6 +14143,11 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
                 restarting = tend_dialogs(agents, config, now)
             except SleeperError as exc:
                 say(f"dialogs: {exc}")
+        if not STOP["requested"]:
+            try:  # the weekly limit as a transcript line (B-493): recorded, shown
+                tend_inline_limits(agents, config, now)
+            except Exception as exc:
+                say(f"inline limits: {type(exc).__name__}: {exc}")
         if not STOP["requested"]:
             try:  # notes and a queued continue only; never a key into a Codex pane
                 tend_codex_panes(agents, config, now)

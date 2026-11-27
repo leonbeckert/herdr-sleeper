@@ -300,6 +300,17 @@ Codex 0.163 TUI, app-server daemon 0.169, Herdr integration v10]*
   session then runs in the TUI, and its hooks get the pane's own environment (lab: the id reached its own pane and
   no other). A host can turn the daemon's auto-start off, but a daemon already running is still used.
 
+**4.11 The usage limit stopped being a screen.** *[version-specific: Claude Code 2.1.29x–2.1.33x]*
+- *Trap:* the watcher answered the weekly limit's menu and moved the session onto a slot with room. Claude then
+  started showing a used-up weekly limit as a line in the transcript instead: the pane was `idle`, the menu path
+  never fired, and the relays typed into such sessions ended at the limit while their senders read "delivered"
+  (2026-11-17, 2026-11-24: by hand each time). Every message typed in drew one more error record.
+- *Instead:* read the transcript's last turn (the same traversal as 4.8), and match the record's structure
+  (`isApiErrorMessage`, `rate_limit`, a `<synthetic>` model), never its words: a reply that quotes the line, or
+  this lesson in a transcript, is no hit. Key the incident by slot and reset, not by error record (every relay
+  adds one), attribute an error only to a process that started before it, and end the incident only at the reset,
+  on a verified other slot, or on a real reply. A new prompt is not recovery.
+
 ## 5. Unknown is not absent
 
 **5.1 Every missing or empty field in Herdr's API can mean "could not tell".** Each place we read one as "no"
