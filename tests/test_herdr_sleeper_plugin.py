@@ -13124,3 +13124,17 @@ def test_a_retry_through_remind_limited_takes_the_ticks_restart(fake: FakeHerdr,
     ctx["clock"]["t"] += 60
     sleeper.watch_tick({}, cfg)                                          # a tick without a restart: it may run
     assert outdated == [1]
+
+
+@pytest.mark.parametrize("outcome,counted", [("restarted", 1), ("restart failed: no shell", 1),
+                                             ("refused: composer draft", 0)])
+def test_an_in_place_restart_counts_for_the_tick(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
+                                                 outcome: str, counted: int) -> None:
+    """Codex 01a21d86 round 4: the displaced-journal path restarted in place without counting."""
+    other = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    sleeper.write_json(sleeper.JOURNAL, {"w1:p1": {"uuid": other, "phase": "displaced", "pane_id": "w1:p1"}})
+    monkeypatch.setattr(sleeper, "restart_in_place", lambda *a, **kw: outcome)
+    monkeypatch.setattr(sleeper, "TICK_RESTARTS", {"n": 0})
+    got = sleeper.restart_agent(fake.agents[0], None, 0.0, "account a", "account b", "account", sleeper.DEFAULTS,
+                                1_000_000.0)
+    assert got == (outcome, None) and sleeper.TICK_RESTARTS["n"] == counted

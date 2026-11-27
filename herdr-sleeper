@@ -12018,7 +12018,10 @@ def restart_agent(agent: dict, since: float | None, window: float, old: str, new
     held = read_json(JOURNAL).get(pane)
     if isinstance(held, dict) and held.get("uuid") != uuid and held.get("phase") == "displaced":
         # the pane keeps a handle for another session; the journal has no room for this one's
-        return restart_in_place(agent, since, window, old, new, what, config, now), None
+        outcome = restart_in_place(agent, since, window, old, new, what, config, now)
+        if not outcome.startswith("refused"):  # the old process was told to exit: a restart of this tick
+            TICK_RESTARTS["n"] += 1
+        return outcome, None
     did, outcome = sleep_agent(agent, window, set(), dry_run=False, idle_since=since, notify_enabled=False,
                                restart=True, allow_focused=since is None)
     if not did:
