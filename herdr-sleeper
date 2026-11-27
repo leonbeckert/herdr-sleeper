@@ -12218,9 +12218,17 @@ def read_limited() -> dict:
 
 
 def prune_limited(data: dict, now: float) -> None:
+    """Forget what is older than LIMIT_KEEP_SECONDS; a session's owed note counts from when it was
+    owed, not from the hit (an obligation made today on a week-old hit stays)."""
+    def at(v: object) -> float:
+        if isinstance(v, dict):
+            owed = v.get("owed")
+            if isinstance(owed, dict) and isinstance(owed.get("since"), (int, float)):
+                return float(owed["since"])
+            return float(v.get("at") or 0)
+        return float(v or 0)  # type: ignore[arg-type]
     for key in ("sessions", "hits", "levels", "early", "notes"):
-        data[key] = {k: v for k, v in data[key].items()
-                     if now - float((v.get("at") if isinstance(v, dict) else v) or 0) < LIMIT_KEEP_SECONDS}
+        data[key] = {k: v for k, v in data[key].items() if now - at(v) < LIMIT_KEEP_SECONDS}
 
 
 def send_note(target: str, body: str) -> None:
@@ -13673,6 +13681,11 @@ def watch_tick(clocks: dict[str, dict], config: dict) -> None:
         say(f"spool fetch: {type(exc).__name__}: {exc}")
     agents = list_agents()
     if config["mail_only"]:  # a host that never sleeps: mail and the sessions' own close wishes, nothing else
+        try:  # a limit note owed before the host went mail_only (account --restart runs here too)
+            with locked(timeout=2):
+                pay_owed_limit_notes()
+        except Exception as exc:
+            say(f"owed limit notes: {type(exc).__name__}: {exc}")
         flush_mail_safely(agents)
         if not STOP["requested"]:
             tend_self_closes()

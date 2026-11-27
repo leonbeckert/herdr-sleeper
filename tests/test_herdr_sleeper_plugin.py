@@ -5745,6 +5745,26 @@ def test_reset_note_is_owed_while_a_delivery_holds_the_mailbox(state: Path, tmp_
     assert mailbox_bodies() == [sleeper.RESET_NOTE.format(slot="a")] and sleeper.read_limited()["sessions"] == {}
 
 
+def test_an_owed_note_outlives_its_old_hit_and_is_paid_on_a_mail_only_host(fake: FakeHerdr,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d6e: prune_limited aged an owed record by its hit (a week-old hit dropped today's
+    obligation), and a mail_only watcher never ran tend_dialogs, which pays them."""
+    now = 1_000_000.0
+    monkeypatch.setattr(sleeper.time, "time", lambda: now)
+    old_hit = now - sleeper.LIMIT_KEEP_SECONDS + 60
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": old_hit}}})
+    data = sleeper.read_limited()
+    with sleeper.mailbox_lock(UUID):
+        sleeper.continue_after_account_restart(UUID, "account b")          # a delivery holds the box: owed
+    data = sleeper.read_limited()
+    sleeper.prune_limited(data, now + 120)                               # past the hit's week, not the debt's
+    assert data["sessions"][UUID]["owed"]["note"] == "continue"
+    sleeper.write_json(sleeper.LIMITED, data)
+    sleeper.watch_tick({}, {**sleeper.DEFAULTS, "mail_only": True})
+    assert sleeper.read_limited()["sessions"] == {}
+    assert sleeper.CONTINUE_NOTE.format(slot="b") in "".join(mailbox_bodies(fake))
+
+
 def test_an_owed_note_queued_before_a_crash_is_not_queued_twice(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The obligation is on disk before the note is queued: a crash after the queue leaves it, and
     paying it again finds the id pending."""
