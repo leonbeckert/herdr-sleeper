@@ -1334,6 +1334,14 @@ machine and with `restart_outdated` off too (`answer_dialogs`, default on):
   can still write a reading from before the hit. A slot hit again within 6 h
   of an early reset waits for its real reset (event `limit-continue`, `why`
   `early reset` or `reset passed`).
+- *v0.1.72 (B-493 stage 0):* both notes are queued without waiting for the
+  session's mailbox. The watcher and `account --restart` queue them under the
+  global lock, while a `deliver` that wakes a sleeper holds the mailbox lock
+  and waits for the global one: waiting there deadlocked both. The note is put
+  on the session's `limited.json` record as `owed` before it is queued; while a
+  delivery holds the mailbox it stays owed (event `limit-note-owed`, once) and
+  each tick queues it again (with `answer_dialogs` off too), by the same id, so
+  it never goes in twice.
 - A pane whose journal row is a displaced handle of another session
   (*v0.1.16*) has no room for a second row: its live session is restarted in
   place instead (exit, then `agent start --resume` in the same pane), the

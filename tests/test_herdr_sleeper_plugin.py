@@ -5665,10 +5665,97 @@ def test_remind_keeps_a_reset_note_when_a_later_session_restarts(fake: FakeHerdr
         sleeper.write_json(sleeper.LIMITED, data)
         return "restarted", None
     monkeypatch.setattr(sleeper, "restart_agent", restart)
-    monkeypatch.setattr(sleeper, "queue_note", lambda *a, **kw: None)
+    monkeypatch.setattr(sleeper, "queue_note", lambda *a, **kw: "new")
     sleeper.remind_limited(agents, sleeper.DEFAULTS, now)
     data = sleeper.read_limited()
     assert data["sessions"] == {} and data["hits"] == {} and data["early"] == {"b": now}
+
+
+def hold_mailbox_then_global(started: Any, done: Any) -> Any:
+    """A `deliver` waking a sleeper (finish_delivery): the session's mailbox lock, then the global
+    lock. Returns the thread."""
+    import threading
+
+    def run() -> None:
+        with sleeper.mailbox_lock(UUID):
+            started.set()
+            with sleeper.locked():
+                pass
+        done.set()
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    assert started.wait(5)
+    return th
+
+
+def test_continue_note_never_waits_for_a_delivery_under_the_global_lock(state: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-493 stage 0: restart_agent queues the continue note under the global lock while a `deliver`
+    may hold the mailbox lock and wait for the global one. The note is owed, not waited for."""
+    import threading
+    now = 1_000_000.0
+    monkeypatch.setattr(sleeper.time, "time", lambda: now)
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": now - 600, "name": "x"}}})
+    started, done = threading.Event(), threading.Event()
+    with sleeper.locked():
+        th = hold_mailbox_then_global(started, done)
+        finished = threading.Event()
+        worker = threading.Thread(target=lambda: (sleeper.continue_after_account_restart(UUID, "account b"),
+                                                  finished.set()), daemon=True)
+        worker.start()
+        assert finished.wait(5), "the continue note waited for the mailbox under the global lock"
+        assert not done.is_set()
+    th.join(5)
+    assert done.is_set()                                                  # the delivery got the global lock
+    rec = sleeper.read_limited()["sessions"][UUID]
+    assert rec["owed"]["note"] == "continue" and rec["owed"]["slot"] == "b"
+    assert mailbox_bodies() == [] and "limit-note-owed" in events() and "limit-continue" not in events()
+    sleeper.pay_owed_limit_notes()                                        # the next tick
+    assert mailbox_bodies() == [sleeper.CONTINUE_NOTE.format(slot="b")]
+    assert sleeper.read_limited()["sessions"] == {} and "limit-continue" in events()
+    sleeper.pay_owed_limit_notes()
+    assert len(mailbox_bodies()) == 1
+
+
+def test_reset_note_is_owed_while_a_delivery_holds_the_mailbox(state: Path, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    now = 1_000_000.0
+    accounts(tmp_path, "a")
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 10, "resets_at": now + 6 * 86400}, "seen_at": now - 30}}))
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": now - 7200}},
+                                         "hits": {"a": now - 7200},
+                                         "levels": {"a": {"at": now - 7200, "used": 100.0, "reset": now - 60}}})
+    agents = [{"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle", "agent_session": {"value": UUID}}]
+    started, done = threading.Event(), threading.Event()
+    with sleeper.locked():
+        th = hold_mailbox_then_global(started, done)
+        finished = threading.Event()
+        worker = threading.Thread(target=lambda: (sleeper.remind_limited(agents, sleeper.DEFAULTS, now),
+                                                  finished.set()), daemon=True)
+        worker.start()
+        assert finished.wait(5), "the reset note waited for the mailbox under the global lock"
+    th.join(5)
+    data = sleeper.read_limited()
+    assert data["sessions"][UUID]["owed"]["note"] == "reset" and data["hits"] == {}
+    sleeper.remind_limited(agents, sleeper.DEFAULTS, now + 60)            # an owed record is not reminded twice
+    assert mailbox_bodies() == []
+    sleeper.pay_owed_limit_notes()
+    assert mailbox_bodies() == [sleeper.RESET_NOTE.format(slot="a")] and sleeper.read_limited()["sessions"] == {}
+
+
+def test_an_owed_note_queued_before_a_crash_is_not_queued_twice(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The obligation is on disk before the note is queued: a crash after the queue leaves it, and
+    paying it again finds the id pending."""
+    now = 1_000_000.0
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": now}}})
+    data = sleeper.read_limited()
+    sleeper.owe_limit_note(data, UUID, "continue", "b", "limit-x-1", now)
+    with sleeper.mailbox_lock(UUID):
+        sleeper.queue_message(UUID, "herdr-sleeper", "the note", "limit-x-1")   # queued, then the crash
+    sleeper.pay_owed_limit_notes()
+    assert len(mailbox_bodies()) == 1 and sleeper.read_limited()["sessions"] == {}
 
 
 def test_limit_menu_never_presses_from_another_option(fake: FakeHerdr, tmp_path: Path,
