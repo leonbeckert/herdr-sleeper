@@ -9913,7 +9913,7 @@ REMOTE_SPAWN_SECONDS = (SPAWN_READY_MS / 1000 + SPAWN_SHELL_SECONDS + SPAWN_SESS
                         + 2 * DELIVER_READY_SECONDS + 120)
 PRESENCE_FIELDS = ("state", "name", "claude_name", "pane", "place", "kind", "cwd", "session", "slept_at",
                    "insomnia", "spawned_by", "mail_queued", "mail_oldest_s", "mail_held",
-                   "closing")  # an older machine sends no mail_*, closing or place
+                   "closing", "limited")  # an older machine sends no mail_*, closing, place or limited
 
 
 def saved_machines() -> dict[str, str]:
@@ -13297,9 +13297,13 @@ def inline_limit(uuid: str, full: bool = False) -> InlineLimit:
                 fh.seek(max(0, st.st_size - INLINE_TAIL_PEEK))
                 peek = fh.read()
                 if INLINE_MARK not in peek and INLINE_MARK_OLD not in peek:
-                    result = InlineLimit("none", why="no limit record near the end")
-                    LIMIT_CACHE[str(path)] = (key, result)
-                    return result
+                    # no limit record in the peek: `none` only when the peek itself shows how the last turn
+                    # ended (a prompt, a reply, another error); bookkeeping all the way back reads the tail
+                    end, _idx, why = last_turn_end(peek.splitlines(), st.st_size > INLINE_TAIL_PEEK)
+                    if end == "error" or (end == "none" and why != "no error"):
+                        result = InlineLimit("none", why=why if end == "none" else "another error")
+                        LIMIT_CACHE[str(path)] = (key, result)
+                        return result
             start = max(0, st.st_size - TRANSCRIPT_TAIL_BYTES)
             fh.seek(start)
             tail = fh.read()
@@ -13432,6 +13436,11 @@ def tend_inline_limits(agents: list[dict], config: dict, now: float) -> list[tup
             inc["retired"], inc["retired_why"] = now, why
             changed = True
             event("limit-inline-end", uuid=inc.get("uuid"), name=inc.get("name"), slot=inc.get("slot"), why=why)
+            # cleared from the record, not watcher memory: a restarted watcher must clear a token shown before
+            live = by_uuid.get(inc.get("uuid"))
+            for pane in {inc.get("pane"), live["pane_id"] if live else None} - {None}:
+                report_limit_token(str(pane), None)
+            LIMIT_TOKENS.pop(str(inc.get("uuid")), None)
     current = open_incidents(data, now)
     new: list[tuple[str, dict, dict]] = []
     for uuid, agent in by_uuid.items():
@@ -13446,9 +13455,10 @@ def tend_inline_limits(agents: list[dict], config: dict, now: float) -> list[tup
         if inc is None:
             continue
         key = f"{uuid}:{inc['slot']}:{int(inc['reset']) if inc['reset'] is not None else 'unknown'}"
-        old = data["inline"].get(key)
-        if isinstance(old, dict) and float(old.get("retired") or 0) >= lim.at:
-            continue  # this error was there before the incident ended: only a newer one is a new incident
+        if any(isinstance(o, dict) and o.get("uuid") == uuid and float(o.get("retired") or 0) >= lim.at
+               for o in data["inline"].values()):
+            continue  # this error was there before an incident ended (any key: a fallback reset moves):
+                      # only a newer error is a new incident
         data["inline"][key] = inc
         current[str(uuid)] = (key, inc)
         new.append((key, inc, agent))
@@ -13481,10 +13491,10 @@ def session_limit(agent: dict | None, uuid: str, now: float) -> dict | None:
     attributed to its process (the watcher may not have ticked since). None: not at one, or unknown."""
     data = read_limited()
     hit = open_incidents(data, now).get(uuid)
-    if hit is not None:
-        return hit[1]
     if agent is None or agent.get("agent") != "claude":
         return None
+    if hit is not None:  # the watcher may not have seen the move or the reply yet
+        return None if incident_over(hit[1], agent, now) else hit[1]
     lim = inline_limit(uuid)
     return attribute_limit(agent, lim, read_usage(), now) if lim.state == "limited" else None
 

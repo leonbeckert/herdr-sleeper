@@ -12513,7 +12513,7 @@ def test_inline_limit_is_the_last_turn_ending_on_the_record(state: Path) -> None
     assert read(said(HIT - 60), api_error(HIT)).state == "none"                          # ENOTFOUND
     assert read(said(HIT - 60), limit_line(HIT, apiError="connection_failed")).why == "another error"
     # no limit record near the end: answered without a parse
-    assert read(said(HIT - 60), replied(HIT)).why == "no limit record near the end"
+    assert read(said(HIT - 60), replied(HIT)).why == "reply"                             # from the peek alone
     assert sleeper.inline_limit(UUID, full=True).why == "reply"
 
 
@@ -12644,3 +12644,43 @@ def test_deliver_to_a_session_at_its_weekly_limit_says_so(fake: FakeHerdr, state
     sleeper.LIMIT_CACHE.clear()
     assert deliver(monkeypatch, "a", body="next", msg_id="nx") == 0
     assert "delivered msg nx to a" in capsys.readouterr().out
+
+
+def test_inline_limit_review_findings(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                      monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Codex 01a21d75: a long bookkeeping tail after the record, the token cleared after a watcher
+    restart, a remote presence row keeping `limited`, and a delivery right after a verified move."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60), limit_line(HIT),
+                       _line(type="attachment", timestamp=_at(HIT + 1), blob="x" * 70_000))
+    assert sleeper.inline_limit(UUID).state == "limited"            # past the 64 KiB peek
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(sleeper.read_limited()["inline"]) == 1
+    row = sleeper.clean_presence_row(next(r for r in sleeper.presence_rows() if r["session"] == UUID), "m2")
+    assert row["limited"].startswith("until ")
+    fake.agents[0]["pid_hint"] = 102                                # moved onto b, the watcher not ticked yet
+    ctx["starts"][102] = HIT + 300
+    accounts(tmp_path, "b", {102: "b"}, written=HIT + 300)
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
+    assert "delivered msg m1 to a" in capsys.readouterr().out
+    sleeper.LIMIT_TOKENS.clear()                                    # a watcher restart, then the tick ends it
+    ctx["clock"]["t"] += 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert limit_tokens(fake)[-1][-2:] == ("--clear-token", sleeper.LIMIT_TOKEN)
+
+
+def test_a_retired_error_never_reopens_under_a_moved_fallback_reset(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60),
+                       limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["reset"] == RESET and inc["reset_from"] == "usage"
+    ctx["clock"]["t"] = RESET + 60                                    # the reset passed; usage shows the next week
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 3, "resets_at": RESET + 7 * 86400}, "seen_at": RESET + 30}}))
+    for _ in range(2):
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+        ctx["clock"]["t"] += 60
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["retired_why"] == "reset passed" and len(inline_events()) == 1
