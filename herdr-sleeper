@@ -13342,8 +13342,7 @@ def weekly_reset(slot: str, usage: dict) -> float | None:
 
 
 def open_incident(inc: object, now: float) -> bool:
-    return (isinstance(inc, dict) and not inc.get("retired")
-            and not (isinstance(inc.get("reset"), (int, float)) and inc["reset"] <= now))
+    return isinstance(inc, dict) and incident_end(inc, now) is None
 
 
 def open_incidents(data: dict, now: float) -> dict[str, tuple[str, dict]]:
@@ -13403,6 +13402,8 @@ def incident_end(inc: dict, now: float) -> float | None:
     reset = inc.get("reset")
     if isinstance(reset, (int, float)) and reset <= now:
         ends.append(float(reset))
+    elif not isinstance(reset, (int, float)) and now - float(inc.get("at") or 0) >= WEEK_SECONDS:
+        ends.append(float(inc.get("at") or 0) + WEEK_SECONDS)  # reset unknown: a week after the first error
     return min(ends) if ends else None
 
 
@@ -13427,6 +13428,8 @@ def incident_over(inc: dict, agent: dict | None, now: float) -> str | None:
     after the error. A prompt is not recovery: each one at the limit draws a new error."""
     if isinstance(inc.get("reset"), (int, float)) and inc["reset"] <= now:
         return "reset passed"
+    if not isinstance(inc.get("reset"), (int, float)) and now - float(inc.get("at") or 0) >= WEEK_SECONDS:
+        return "a week passed (reset unknown)"  # the weekly window has turned over by then, whenever it does
     if agent is None or agent.get("agent") != "claude":
         return None  # asleep, or not reported: decided once it runs again, or at the reset
     present, _argv, pid = agent_process(agent["pane_id"], "claude")
