@@ -12348,8 +12348,10 @@ def continue_after_account_restart(uuid: str, new: str) -> None:
     if not isinstance(rec, dict):
         return
     slot = new.removeprefix("account ")
-    owe_limit_note(data, str(uuid), "continue", slot, f"limit-{str(uuid)[:8]}-{int(float(rec.get('at') or 0))}",
-                   time.time())
+    msg_id = f"limit-{str(uuid)[:8]}-{int(float(rec.get('at') or 0))}"
+    if isinstance(rec.get("move"), (int, float)):  # an inline incident's move attempt: a retry is a new note
+        msg_id += f"-{int(rec['move'])}"
+    owe_limit_note(data, str(uuid), "continue", slot, msg_id, time.time())
     pay_limit_note(data, str(uuid))
 
 
@@ -13577,7 +13579,8 @@ def after_inline_limit(key: str, agent: dict, config: dict, now: float,
         data["hits"][slot] = at
         data["levels"][slot] = {"at": at, "used": used, "reset": inc.get("reset"), "early": not retry}
     if valid_session_id(uuid):
-        data["sessions"][uuid] = {"slot": slot, "at": at, "pane": pane, "name": agent.get("name"), "inline": key}
+        data["sessions"][uuid] = {"slot": slot, "at": at, "pane": pane, "name": agent.get("name"), "inline": key,
+                                  "move": now}  # each attempt's continue note gets its own id
     prune_limited(data, now)
     write_json(LIMITED, data)
     event("limit-inline-act", uuid=uuid, pane=pane, name=agent.get("name"), slot=slot, again=again)
@@ -13625,7 +13628,7 @@ def note_move_tried(uuid: str, now: float) -> None:
         write_json(LIMITED, data)
 
 
-def tend_inline_moves(agents: list[dict], config: dict, now: float) -> dict | None:
+def tend_inline_moves(agents: list[dict], config: dict, now: float) -> tuple[bool, dict | None]:
     """Watcher, under the lock: after_inline_limit for each open incident whose session is live and
     idle, once; again (LIMIT_RETRY_SECONDS after the last act) for an incident still open whose
     session record is gone: the continue note drops it as the restart starts, before the new slot
@@ -13633,7 +13636,7 @@ def tend_inline_moves(agents: list[dict], config: dict, now: float) -> dict | No
     remind_limited retries. At most one restart attempt per tick (a delegated one's stub wake is
     awaited outside the lock)."""
     if not config["answer_dialogs"]:
-        return None
+        return False, None
     data = read_limited()
     by_uuid = {(a.get("agent_session") or {}).get("value"): a for a in agents if a.get("agent") == "claude"}
     for uuid, (key, inc) in sorted(open_incidents(data, now).items(), key=lambda kv: float(kv[1][1].get("at") or 0)):
@@ -13646,8 +13649,8 @@ def tend_inline_moves(agents: list[dict], config: dict, now: float) -> dict | No
             continue
         attempted, restarting = after_inline_limit(key, agent, config, now, again=again)
         if attempted:
-            return restarting
-    return None
+            return True, restarting
+    return False, None
 
 
 def shell_report(agent: dict) -> str:
@@ -14269,6 +14272,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
     exclude = set(config["exclude"])
     before = json.dumps(clocks, sort_keys=True)
     restarting: dict | None = None
+    moved = False  # an inline-limit move was attempted this tick: no other restart in it
     try:  # unreadable claims: everything goes on to assess, which refuses every sleep
         held = set(insomnia_claims(now))
     except SleeperError:
@@ -14365,7 +14369,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
             try:  # the weekly limit as a transcript line (B-493): recorded, shown, then moved like the menu's
                 tend_inline_limits(agents, config, now)
                 if restarting is None:
-                    restarting = tend_inline_moves(agents, config, now)
+                    moved, restarting = tend_inline_moves(agents, config, now)
             except Exception as exc:
                 say(f"inline limits: {type(exc).__name__}: {exc}")
         if not STOP["requested"]:
@@ -14378,7 +14382,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
                 tend_api_errors(agents, config, now)
             except Exception as exc:
                 say(f"auto-resume: {type(exc).__name__}: {exc}")
-        if config["restart_outdated"] and not STOP["requested"] and restarting is None:
+        if config["restart_outdated"] and not STOP["requested"] and restarting is None and not moved:
             try:
                 restarting = restart_onto_new_build(agents, clocks, {a["pane_id"] for a in due + early},
                                                     read_json(JOURNAL), config, now)

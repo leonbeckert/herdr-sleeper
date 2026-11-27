@@ -13046,6 +13046,10 @@ def test_a_delegated_move_that_comes_back_on_the_old_slot_is_tried_again(
     assert len(tries) == 2                                               # back on a, verified: moved again
     (inc,) = sleeper.read_limited()["inline"].values()
     assert not inc.get("retired") and inline_events("limit-inline-act")[-1]["again"] is True
+    ids = [json.loads(p.read_text())["id"] for p in sorted((sleeper.MAILBOX / UUID).glob("*.json"))]
+    typed = [c[3] for c in fake.calls if c[:2] == ("agent", "prompt")]
+    notes = {i for i in ids} | {m.group(1) for t in typed for m in [re.search(r"msg (limit-[\w-]+)", t)] if m}
+    assert len(notes) == 2                                               # Codex 01a21d86 P1: a fresh note per move
 
 
 def test_a_refused_move_is_tried_again_every_five_minutes_not_every_tick(
@@ -13085,7 +13089,18 @@ def test_inline_moves_attempt_one_restart_per_tick(fake: FakeHerdr, state: Path,
     tried: list[str] = []
     monkeypatch.setattr(sleeper, "restart_agent",
                         lambda agent, *a: (tried.append(agent["pane_id"]), ("restarted", None))[1])
-    assert sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now) is None
+    assert sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now) == (True, None)
     assert tried == ["w1:p0"]
     sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now + 60)
     assert tried == ["w1:p0", "w1:p1"]
+
+
+def test_an_inline_move_takes_the_ticks_restart(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 round 2: a synchronous inline move returned no entry, so restart_outdated
+    restarted another session in the same tick."""
+    move_setup(fake, state, tmp_path, monkeypatch)
+    outdated: list[int] = []
+    monkeypatch.setattr(sleeper, "restart_onto_new_build", lambda *a, **kw: outdated.append(1))
+    sleeper.watch_tick({}, {**sleeper.DEFAULTS, "restart_outdated": True})
+    assert fake.signals == [(101, signal.SIGTERM)] and outdated == []
