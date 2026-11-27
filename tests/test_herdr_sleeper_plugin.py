@@ -12775,3 +12775,26 @@ def test_a_new_error_after_the_reset_is_a_new_incident_though_the_tick_came_late
     sleeper.watch_tick({}, sleeper.DEFAULTS)
     incs = sorted(sleeper.read_limited()["inline"].values(), key=lambda i: i["at"])
     assert incs[0]["retired_why"] == "reset passed" and incs[1]["reset"] == nxt and not incs[1].get("retired")
+
+
+def test_a_week_old_limit_error_never_counts_again(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    """Codex 01a21d75 round 5: once pruning forgot the ended incident, a fallback reset a week on must
+    not make the same old error a limit again."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60),
+                       limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    ctx["clock"]["t"] = HIT + 8 * 86400
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 3, "resets_at": RESET + 7 * 86400}, "seen_at": HIT + 8 * 86400}}))
+    for _ in range(2):
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+        ctx["clock"]["t"] += 60
+    assert len(inline_events()) == 1 and all(i.get("retired") for i in sleeper.read_limited()["inline"].values())
+    data = sleeper.read_limited()
+    sleeper.prune_limited(data, ctx["clock"]["t"])
+    sleeper.write_json(sleeper.LIMITED, data)
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
+    assert "delivered msg m1 to a" in capsys.readouterr().out

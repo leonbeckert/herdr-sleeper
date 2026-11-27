@@ -1383,7 +1383,8 @@ the last turn of every claude session that is not `working`:
   window.
 - A hit counts for the claude process in the pane only when the error is
   younger than that process (a restart since: never), and on the slot that
-  process runs on (the launcher's run record).
+  process runs on (the launcher's run record). An error a week old or more
+  never counts: it is past its weekly reset.
 - One incident per session, slot and reset goes into `limited.json`
   (`inline`), with the first error's time, the pid and the slot (event
   `limit-inline`, once). More relays at the limit, watcher restarts and later

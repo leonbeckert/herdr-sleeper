@@ -12070,6 +12070,7 @@ DIALOG_ACT_SECONDS = 20                # a dialog is answered on a later sightin
 DIALOG_ACT_FOCUSED_SECONDS = 300       # ... and a focused pane (someone may be looking) gets 5 minutes
 LIMIT_SETTLE_SECONDS = 10              # how long after Enter the pane may take to report idle
 LIMIT_KEEP_SECONDS = 7 * 86400         # limited.json forgets a session or a hit after this
+WEEK_SECONDS = 7 * 86400               # an inline weekly-limit error older than this is past its reset
 MENU_TAIL_LINES = 20                   # a dialog's text must be this close to the bottom of the screen
 DIALOG_SEEN: dict[str, dict] = {}      # pane -> {seq, kind, first}: per-process watcher memory
 NOTE_JOBS: list[subprocess.Popen] = []  # detached `deliver` runs to the monitor session
@@ -13370,6 +13371,8 @@ def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> d
     slot is unknown, or the reset has passed."""
     if lim.state != "limited" or lim.at is None:
         return None
+    if now - lim.at >= WEEK_SECONDS:  # a weekly limit's error a week old is past its reset, whatever the
+        return None                   # fallback says now (and limited.json forgets incidents after a week)
     present, _argv, pid = agent_process(agent["pane_id"], "claude")
     if present is not True or not isinstance(pid, int):
         return None
