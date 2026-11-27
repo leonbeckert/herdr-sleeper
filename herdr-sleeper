@@ -11962,6 +11962,7 @@ def restart_reason(agent: dict) -> tuple[str, str, str] | None:
 RUNTIMES = {"node", "bun", "deno"}
 RESTART_COOLDOWN_SECONDS = 6 * 3600
 RESTART_TRIED: dict[str, float] = {}  # session id -> when the watcher last restarted it
+TICK_RESTARTS = {"n": 0}  # restarts restart_agent did in this watcher tick (sleep_tick resets it): one per tick
 
 
 def outdated_build(agent: dict) -> tuple[str, str] | None:
@@ -12024,6 +12025,7 @@ def restart_agent(agent: dict, since: float | None, window: float, old: str, new
         note_skip(pane, f"restart onto {new} refused: {outcome}")
         return f"refused: {outcome}", None
     RESTART_TRIED[str(uuid)] = now  # one try per cooldown: a restart that does not take must not loop
+    TICK_RESTARTS["n"] += 1
     entry = read_json(JOURNAL).get(pane)
     result = wake_entry(entry, via=f"restart:{new}", key=pane) if isinstance(entry, dict) else False
     name = wake_name(entry or {"pane_id": pane})
@@ -14273,6 +14275,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
     before = json.dumps(clocks, sort_keys=True)
     restarting: dict | None = None
     moved = False  # an inline-limit move was attempted this tick: no other restart in it
+    TICK_RESTARTS["n"] = 0  # ... nor after any restart restart_agent did (the menu's, remind_limited's)
     try:  # unreadable claims: everything goes on to assess, which refuses every sleep
         held = set(insomnia_claims(now))
     except SleeperError:
@@ -14368,7 +14371,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
         if not STOP["requested"]:
             try:  # the weekly limit as a transcript line (B-493): recorded, shown, then moved like the menu's
                 tend_inline_limits(agents, config, now)
-                if restarting is None:
+                if restarting is None and not TICK_RESTARTS["n"]:
                     moved, restarting = tend_inline_moves(agents, config, now)
             except Exception as exc:
                 say(f"inline limits: {type(exc).__name__}: {exc}")
@@ -14382,7 +14385,8 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
                 tend_api_errors(agents, config, now)
             except Exception as exc:
                 say(f"auto-resume: {type(exc).__name__}: {exc}")
-        if config["restart_outdated"] and not STOP["requested"] and restarting is None and not moved:
+        if (config["restart_outdated"] and not STOP["requested"] and restarting is None and not moved
+                and not TICK_RESTARTS["n"]):
             try:
                 restarting = restart_onto_new_build(agents, clocks, {a["pane_id"] for a in due + early},
                                                     read_json(JOURNAL), config, now)

@@ -13104,3 +13104,23 @@ def test_an_inline_move_takes_the_ticks_restart(fake: FakeHerdr, state: Path, tm
     monkeypatch.setattr(sleeper, "restart_onto_new_build", lambda *a, **kw: outdated.append(1))
     sleeper.watch_tick({}, {**sleeper.DEFAULTS, "restart_outdated": True})
     assert fake.signals == [(101, signal.SIGTERM)] and outdated == []
+
+
+def test_a_retry_through_remind_limited_takes_the_ticks_restart(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 round 3: a first refused inline move that later goes through remind_limited
+    (inside tend_dialogs) must keep restart_outdated and further inline moves out of that tick."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    fake.helpers = {200: "zsh"}                                          # refused at first: a background shell
+    outdated: list[int] = []
+    monkeypatch.setattr(sleeper, "restart_onto_new_build", lambda *a, **kw: outdated.append(1))
+    cfg = {**sleeper.DEFAULTS, "restart_outdated": True}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [] and "limit-blocked" in events() and outdated == []   # the attempt took the tick
+    ctx["clock"]["t"] += sleeper.LIMIT_RETRY_SECONDS + 1
+    fake.helpers = {}                                                    # the shell ended: remind_limited moves it
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)] and outdated == []
+    ctx["clock"]["t"] += 60
+    sleeper.watch_tick({}, cfg)                                          # a tick without a restart: it may run
+    assert outdated == [1]
