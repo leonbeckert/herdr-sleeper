@@ -13389,6 +13389,20 @@ def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> d
             "pid_start": start, "pane": agent["pane_id"], "name": agent.get("name"), "seen": now}
 
 
+def new_incident(data: dict, agent: dict, lim: InlineLimit, usage: dict, now: float) -> dict | None:
+    """attribute_limit, minus an error that was there before an incident of this session on the same
+    slot ended (whatever its key: a fallback reset moves with usage.json): only a newer error is a new
+    incident. Another slot's incident does not count: an error is never attributed across a restart."""
+    inc = attribute_limit(agent, lim, usage, now)
+    if inc is None or lim.at is None:
+        return None
+    for old in data["inline"].values():
+        if (isinstance(old, dict) and old.get("uuid") == inc["uuid"] and old.get("slot") == inc["slot"]
+                and float(old.get("retired") or 0) >= lim.at):
+            return None
+    return inc
+
+
 def incident_over(inc: dict, agent: dict | None, now: float) -> str | None:
     """Why an open incident ends now, or None: its reset passed, the session runs on another slot (a
     new process whose slot is verified; a pending or delegated wake is not), or a real reply came
@@ -13451,14 +13465,10 @@ def tend_inline_limits(agents: list[dict], config: dict, now: float) -> list[tup
             continue
         if usage is None:
             usage = read_usage()
-        inc = attribute_limit(agent, lim, usage, now)
+        inc = new_incident(data, agent, lim, usage, now)
         if inc is None:
             continue
         key = f"{uuid}:{inc['slot']}:{int(inc['reset']) if inc['reset'] is not None else 'unknown'}"
-        if any(isinstance(o, dict) and o.get("uuid") == uuid and float(o.get("retired") or 0) >= lim.at
-               for o in data["inline"].values()):
-            continue  # this error was there before an incident ended (any key: a fallback reset moves):
-                      # only a newer error is a new incident
         data["inline"][key] = inc
         current[str(uuid)] = (key, inc)
         new.append((key, inc, agent))
@@ -13496,7 +13506,7 @@ def session_limit(agent: dict | None, uuid: str, now: float) -> dict | None:
     if hit is not None:  # the watcher may not have seen the move or the reply yet
         return None if incident_over(hit[1], agent, now) else hit[1]
     lim = inline_limit(uuid)
-    return attribute_limit(agent, lim, read_usage(), now) if lim.state == "limited" else None
+    return new_incident(data, agent, lim, read_usage(), now) if lim.state == "limited" else None
 
 
 def stalled_turn(uuid: str, now: float) -> Stall | None:

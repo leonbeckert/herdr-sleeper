@@ -12684,3 +12684,49 @@ def test_a_retired_error_never_reopens_under_a_moved_fallback_reset(fake: FakeHe
         ctx["clock"]["t"] += 60
     (inc,) = sleeper.read_limited()["inline"].values()
     assert inc["retired_why"] == "reset passed" and len(inline_events()) == 1
+
+
+def test_a_new_limit_on_the_new_slot_is_a_new_incident_and_delivery_ignores_a_retired_error(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """Codex 01a21d75 round 2: the retired-error dedup is per slot, and delivery uses it too."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60),
+                       limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    ctx["clock"]["t"] = RESET + 60                                    # a's fallback reset passed, usage moved on
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 3, "resets_at": RESET + 7 * 86400}, "seen_at": RESET + 30}}))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
+    assert "delivered msg m1 to a" in capsys.readouterr().out          # the old error is not limited again
+    # moved onto b (pid 102), where it hits b's limit before the next tick
+    fake.agents[0]["pid_hint"] = 102
+    ctx["starts"][102] = ctx["clock"]["t"] + 100
+    accounts(tmp_path, "b", {102: "b"}, written=ctx["clock"]["t"] + 100)
+    write_transcript(state, said(HIT - 60), limit_line(HIT, "You've hit your weekly limit · resets soon"),
+                     said(ctx["clock"]["t"] + 190, "[relayed]"),
+                     limit_line(ctx["clock"]["t"] + 200, "You've hit your weekly limit · resets Dec 4 at 6am (Europe/Berlin)",
+                                err="5ab1e00b"))
+    ctx["clock"]["t"] += 300
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    incs = sleeper.read_limited()["inline"]
+    assert sorted(i["slot"] for i in incs.values()) == ["a", "b"]
+    assert next(i for i in incs.values() if i["slot"] == "b").get("retired") is None
+
+
+def test_a_limit_on_the_new_slot_seen_in_the_tick_that_ends_the_old_one(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)                          # incident on a at HIT+60
+    t = ctx["clock"]["t"]
+    fake.agents[0]["pid_hint"] = 102                                  # onto b at t+100, b's limit at t+200
+    ctx["starts"][102] = t + 100
+    accounts(tmp_path, "b", {102: "b"}, written=t + 100)
+    write_transcript(state, said(HIT - 60), limit_line(HIT), said(t + 190, "[relayed]"),
+                     limit_line(t + 200, "You've hit your weekly limit · resets Nov 28 at 6am (Europe/Berlin)",
+                                err="5ab1e00c"))
+    ctx["clock"]["t"] = t + 300
+    sleeper.watch_tick({}, sleeper.DEFAULTS)                          # ends a, opens b in the same tick
+    incs = {i["slot"]: i for i in sleeper.read_limited()["inline"].values()}
+    assert incs["a"]["retired_why"] == "runs on slot b" and not incs["b"].get("retired")
