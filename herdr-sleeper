@@ -13390,12 +13390,13 @@ def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> d
 
 
 def incident_end(inc: dict, now: float) -> float | None:
-    """When an incident ended: its recorded retirement, else its reset once that passed (before the
-    watcher wrote it), else None (open)."""
-    if inc.get("retired"):
-        return float(inc["retired"])
+    """When an incident ended: the earliest boundary known, its reset once that passed (whether the
+    watcher wrote the retirement yet or only later) or its recorded retirement; None while open."""
+    ends = [float(inc["retired"])] if isinstance(inc.get("retired"), (int, float)) else []
     reset = inc.get("reset")
-    return float(reset) if isinstance(reset, (int, float)) and reset <= now else None
+    if isinstance(reset, (int, float)) and reset <= now:
+        ends.append(float(reset))
+    return min(ends) if ends else None
 
 
 def new_incident(data: dict, agent: dict, lim: InlineLimit, usage: dict, now: float) -> dict | None:

@@ -12760,3 +12760,18 @@ def test_delivery_applies_recovery_boundaries_before_the_watcher_ticks(
         {"a": {"seven_day": {"used_percentage": 3, "resets_at": RESET + 7 * 86400}, "seen_at": RESET + 30}}))
     assert deliver(monkeypatch, "a", body="again", msg_id="m2") == 0
     assert "delivered msg m2 to a" in capsys.readouterr().out
+
+
+def test_a_new_error_after_the_reset_is_a_new_incident_though_the_tick_came_later(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d75 round 4: the earliest boundary counts (the reset), not the tick that wrote it."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    nxt = sleeper.dt.datetime(2026, 12, 4, 6, 0, tzinfo=BERLIN).timestamp()
+    write_transcript(state, said(HIT - 60), limit_line(HIT), said(RESET + 5),
+                     limit_line(RESET + 10, "You've hit your weekly limit · resets Dec 4 at 6am (Europe/Berlin)",
+                                err="5ab1e00e"))
+    ctx["clock"]["t"] = RESET + 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    incs = sorted(sleeper.read_limited()["inline"].values(), key=lambda i: i["at"])
+    assert incs[0]["retired_why"] == "reset passed" and incs[1]["reset"] == nxt and not incs[1].get("retired")
