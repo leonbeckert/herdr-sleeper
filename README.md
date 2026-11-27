@@ -658,7 +658,12 @@ read or any failure blocks nothing.
 `turn-ends.jsonl` keeps one row per turn with the origin and chain, the
 reply's class, the session, pane, Herdr name, turn length, open-ask count and
 `gate` (`blocked`, `dry-run`,
-`off`, or null when the gate didn't apply), never text. The hooks print
+`off`, or null when the gate didn't apply), never text. Since row v4 (0.1.71)
+also `waits_rule`, the classifier rule that decided a wait (`todo:please run`,
+`question:should i`, `question:?end`, …: the phrase the classifier's own
+vocabulary matched, letters only, at most 40 characters), and `asks_opened`,
+the asks the session opened during that turn in any state; `turn-ends`
+sums waits and sent-back turns by rule (`by_rule`, `blocked_by_rule`). The hooks print
 nothing else, never wait on a lock (a held one drops the row, not the block;
 one Herdr call of at most 2 s keeps the Stop inside its 5 s) and leave only an
 error's class name. `herdr-sleeper turn-ends [--hours N] [--json]` sums them

@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.70"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.71"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -10753,7 +10753,7 @@ def live_claude_named(to: str) -> bool:
 # memory and only the class is kept. A turn whose reply seems to wait on the owner while no ask covers
 # it (opened this turn or named in the reply) is sent back once (ask_gate) to file an ask, whoever
 # started it: the owner reads the panes, not the chats (2026-11-17).
-TURN_SCHEMA = 3                 # row layout and classifier version; bump when either changes
+TURN_SCHEMA = 4                 # row layout and classifier version; bump when either changes (4: waits_rule, asks_opened)
 TURN_MAX_BYTES = 2_000_000      # turn-ends.jsonl rotates to .1 past this (summaries report the retained range)
 TURN_HERDR_TIMEOUT = 2.0        # the one Herdr call a Stop makes (the hook's own timeout is 5 s)
 # A sentence or list item starts here: an imperative, not "I'll run it in a new shell". No nested
@@ -10868,23 +10868,48 @@ def _waits_for_reader(text: str) -> bool:
     return False
 
 
-def waits_on_owner(text: str) -> str:
-    """question, todo or none, from the end of a reply: a step for the owner in the last three
-    paragraphs (a command he is to run often sits alone after the request), a question in the last
-    two. Code blocks, `>` quote and callout lines and inline quotes ("…") don't count; nor does a
-    `?` that only ends a heading or a bold label."""
+RULE_PHRASE_RE = re.compile(r"[^a-zäöüß' ]+")
+
+
+def _rule_phrase(match: re.Match[str]) -> str:
+    """The classifier phrase a regex matched, as a fixed rule id: lower case, letters only, at most 40
+    characters. It comes from the classifier's own vocabulary (its literals, a bullet or a "please"
+    before them), never more of the reply (layout msg dd3ef628: which rule fires)."""
+    return " ".join(RULE_PHRASE_RE.sub(" ", match.group(0).lower()).split())[:40] or "?"
+
+
+def waits_rule(text: str) -> tuple[str, str | None]:
+    """(question, todo or none, the rule that decided it), from the end of a reply: a step for the owner
+    in the last three paragraphs (a command he is to run often sits alone after the request), a question
+    in the last two. Code blocks, `>` quote and callout lines and inline quotes ("…") don't count; nor
+    does a `?` that only ends a heading or a bold label. The rule is `todo:<phrase>`, `todo:waiting on
+    you`, `question:<phrase>`, `question:?end` (the tail ends in a `?`) or `question:?line` (a line
+    of it does); None for none."""
     text = re.sub(r"```.*?```", " ", text, flags=re.S)
     text = re.sub(r"(?m)^[ \t]*>.*$", "", text)   # quoted lines, also those right under a line of prose
     text = INLINE_QUOTE_RE.sub(" ", text)
     paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
     todo = "\n".join(paras[-3:])
-    if WAIT_TODO_RE.search(todo) or _waits_for_reader(todo):
-        return "todo"
+    hit = WAIT_TODO_RE.search(todo)
+    if hit:
+        return "todo", "todo:" + _rule_phrase(hit)
+    if _waits_for_reader(todo):
+        return "todo", "todo:waiting on you"
     paras = [p for p in re.split(r"\n\s*\n", LABEL_LINE_RE.sub("", text)) if p.strip()]
     tail = "\n".join(paras[-2:])
-    if WAIT_ASK_RE.search(tail) or re.search(r"\?[*_)\]\s]*$", tail.strip()) or re.search(r"\?[*_)]*\s*\n", tail):
-        return "question"
-    return "none"
+    hit = WAIT_ASK_RE.search(tail)
+    if hit:
+        return "question", "question:" + _rule_phrase(hit)
+    if re.search(r"\?[*_)\]\s]*$", tail.strip()):
+        return "question", "question:?end"
+    if re.search(r"\?[*_)]*\s*\n", tail):
+        return "question", "question:?line"
+    return "none", None
+
+
+def waits_on_owner(text: str) -> str:
+    """question, todo or none (waits_rule without the rule)."""
+    return waits_rule(text)[0]
 
 
 def turn_identity() -> tuple[str | None, str | None, str | None]:
@@ -10915,25 +10940,31 @@ def _created_epoch(rec: dict) -> float | None:
 
 
 def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
-                    started: float | None = None, reply: str = "") -> tuple[int | None, int | None]:
-    """(open asks this session holds, of them the ones that cover this reply), read without the lock and
-    without quarantining a damaged file (read_asks() would); (None, None) when the file can't be read.
-    An ask covers the reply when it was opened during this turn or the reply names its id: an older
-    ask about something else doesn't carry a new request in the chat."""
+                    started: float | None = None, reply: str = "") -> tuple[int | None, int | None, int | None]:
+    """(open asks this session holds, of them the ones that cover this reply, asks it opened during this
+    turn in any state, None for a turn without a prompt: no known start), read without the lock and without quarantining a damaged file (read_asks()
+    would); (None, None, None) when the file can't be read. An ask covers the reply when it was opened
+    during this turn or the reply names its id: an older ask about something else doesn't carry a new
+    request in the chat. The third counts a to-do already done or withdrawn in the same turn too."""
     try:
         asks = read_json(ASKS)
     except (SleeperError, OSError):
-        return None, None
+        return None, None, None
     mine = {k: v for k, v in asks.items() if isinstance(v, dict) and v.get("state") == "open"
             and ask_is_mine(v, uuid, name, pane, terminal)}
     if not mine and not (name and pane and terminal) and any(
             isinstance(v, dict) and v.get("state") == "open" and v.get("asker_pane") in (pane, None)
             for v in asks.values()):
-        return None, None   # an ask kept over a /clear can't be ruled out without the name and terminal
+        return None, None, None   # an ask kept over a /clear can't be ruled out without the name and terminal
     since = started - 1 if started is not None else time.time() - NO_PROMPT_ASK_WINDOW
     covering = [k for k, v in mine.items()
                 if (_created_epoch(v) or 0) >= since or (len(str(k)) >= 4 and str(k) in reply)]
-    return len(mine), len(covering)
+    # Only a turn with a prompt has a start: the no-prompt window above is for coverage, not a turn boundary
+    # (it would count one ask again in every background turn after it; codex-review 01a21a85).
+    opened = None if started is None else sum(
+        1 for v in asks.values() if isinstance(v, dict) and ask_is_mine(v, uuid, name, pane, terminal)
+        and (_created_epoch(v) or 0) >= started - 1)
+    return len(mine), len(covering), opened
 
 
 def append_turn_row(row: dict) -> bool:
@@ -11106,10 +11137,10 @@ def record_turn_end(payload: dict) -> str | None:
     row = {
         "v": TURN_SCHEMA, "at": dt.datetime.now().isoformat(timespec="seconds"), "session": uuid, "name": name,
         "pane": pane, "origin": origin, "chain": chain, "turn_s": int(time.time() - started) if started else None,
-        "waits": waits_on_owner(reply) if isinstance(reply, str) else "unknown",
         "stop_hook_active": bool(payload.get("stop_hook_active"))}
-    row["open_asks"], row["covering_asks"] = open_asks_quiet(uuid, name, pane, terminal, started,
-                                                            reply if isinstance(reply, str) else "")
+    row["waits"], row["waits_rule"] = waits_rule(reply) if isinstance(reply, str) else ("unknown", None)
+    row["open_asks"], row["covering_asks"], row["asks_opened"] = open_asks_quiet(
+        uuid, name, pane, terminal, started, reply if isinstance(reply, str) else "")
     row["gate"] = ask_gate(row, active)
     with contextlib.suppress(OSError):   # a row lost to the disk is a row lost to a held lock: the gate stands
         append_turn_row(row)
@@ -11139,6 +11170,15 @@ def turn_hook(hook_event: str, payload: dict) -> None:
         return
     if out:
         print(out)
+
+
+def _rule_counts(rows: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for r in rows:
+        if r.get("v", 0) >= 4:
+            key = str(r.get("waits_rule"))
+            counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def cmd_turn_ends(args: argparse.Namespace) -> int:
@@ -11179,7 +11219,11 @@ def cmd_turn_ends(args: argparse.Namespace) -> int:
         "unknown_reply": sum(1 for r in rows if r.get("waits") == "unknown"),
         "unknown_asks": sum(1 for r in waits if r.get("open_asks") is None), "errors": errors,
         "gate": {g: sum(1 for r in rows if r.get("gate") == g) for g in ("blocked", "dry-run", "off")},
-        "by_origin": dict(sorted(by_origin.items())), "sessions": dict(sorted(per.items(), key=lambda kv: -kv[1])[:10])}
+        "by_origin": dict(sorted(by_origin.items())), "sessions": dict(sorted(per.items(), key=lambda kv: -kv[1])[:10]),
+        # Rows from v4 on (waits_rule, asks_opened): which classifier rule decided each wait and, of the
+        # ones the gate sent back, how many got an ask in that turn (layout msg dd3ef628).
+        "by_rule": _rule_counts(waits), "blocked_by_rule": _rule_counts([r for r in rows if r.get("gate") == "blocked"]),
+        "waits_with_new_ask": sum(1 for r in waits if (r.get("asks_opened") or 0) > 0)}
     if args.json:
         print(json.dumps(summary))
         return 0
@@ -11191,6 +11235,10 @@ def cmd_turn_ends(args: argparse.Namespace) -> int:
           f"{gate['off']} while the gate was off")
     for k, v in summary["by_origin"].items():
         print(f"  {k:13} {v['turns']:5} turns  {v['waits']:4} wait  {v['without_ask']:4} without an ask")
+    if summary["by_rule"]:
+        print(f"  rules that decided a wait (rows from v4; {summary['waits_with_new_ask']} waits opened an ask that turn):")
+        for k, v in list(summary["by_rule"].items())[:10]:
+            print(f"  {v:4}  {k}  ({summary['blocked_by_rule'].get(k, 0)} sent back)")
     if per:
         print("  owner-started or ask-answer turns that wait without an ask, by session:")
     for k, v in summary["sessions"].items():

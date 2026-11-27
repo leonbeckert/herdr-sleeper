@@ -9350,6 +9350,53 @@ def test_a_turn_is_one_metadata_row_and_the_hooks_print_nothing(
     assert "frobnicator" not in json.dumps(row) and "push" not in json.dumps(row)   # no text is kept
 
 
+@pytest.mark.parametrize(("reply", "want"), [
+    ("Built. Should I push it to main?", ("question", "question:should i")),
+    ("Done.\n\n- tell me which one", ("question", "question:tell me")),
+    ("All set. Ready for the next one?", ("question", "question:?end")),
+    ("Please run `make deploy` on web01.", ("todo", "todo:please run")),
+    ("The build is ready, still waiting on you.", ("todo", "todo:waiting on you")),
+    ("Pushed and deployed.", ("none", None)),
+])
+def test_waits_rule_names_the_rule_that_decided(reply: str, want: tuple[str, str | None]) -> None:
+    assert sleeper.waits_rule(reply) == want
+    assert sleeper.waits_on_owner(reply) == want[0]
+
+
+def test_a_rule_id_is_the_classifier_phrase_never_more_of_the_reply() -> None:
+    kind, rule = sleeper.waits_rule("Fixed the parser for ACME-4711 in /srv/secret-path.\n\nPlease run the migration on prod-db-7?")
+    assert kind == "todo" and rule == "todo:please run"
+    assert len(rule) <= 45 and "acme" not in rule and "prod" not in rule
+
+
+def test_a_turn_row_counts_the_asks_opened_in_it(
+        fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "UserPromptSubmit", "session_id": UUID, "prompt": "go"})
+    now = time.time()
+    sleeper.write_json(sleeper.ASKS, {
+        "q1": {"state": "open", "uuid": UUID, "panel": "p1", "created_ts": now},          # this turn, open
+        "q2": {"state": "withdrawn", "uuid": UUID, "panel": "p1", "created_ts": now},     # this turn, already gone
+        "q3": {"state": "open", "uuid": UUID, "panel": "p1", "created_ts": now - 86400},  # an older one
+        "q4": {"state": "open", "uuid": "someone-else", "panel": "p9", "created_ts": now},
+    })
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "stop_hook_active": False,
+                                       "last_assistant_message": "Opened q1. Should I also push it?"})
+    (row,) = _turn_rows()
+    assert row["v"] == 4 and row["waits"] == "question" and row["waits_rule"] == "question:should i"
+    assert (row["open_asks"], row["covering_asks"], row["asks_opened"]) == (2, 1, 2)
+
+
+def test_a_turn_without_a_prompt_has_no_asks_opened_count(
+        fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    # A background wake has no turn start: an ask withdrawn ten minutes ago is not "opened in this turn".
+    sleeper.write_json(sleeper.ASKS, {"q1": {"state": "withdrawn", "uuid": UUID, "panel": "p1",
+                                             "created_ts": time.time() - 600}})
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "last_assistant_message": "Done."})
+    (row,) = _turn_rows()
+    assert row["origin"] == "no-prompt" and row["asks_opened"] is None and row["waits_rule"] is None
+
+
 def test_a_stop_without_a_prompt_or_reply_is_still_counted(
         fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     sleeper.write_json(sleeper.ASKS, {"q1": {"state": "open", "uuid": UUID, "panel": "p1", "created": 1}})
@@ -9597,7 +9644,7 @@ def test_the_ask_gate_blocks_a_turn_the_owner_did_not_start(
     assert json.loads(out) == {"decision": "block", "reason": sleeper.ASK_GATE_REASON}
     assert out.count("\n") == 1 and out.strip().startswith("{")            # one JSON object, nothing else
     (row,) = _turn_rows()
-    assert row["origin"] == origin and row["gate"] == "blocked" and row["v"] == 3
+    assert row["origin"] == origin and row["gate"] == "blocked" and row["v"] == sleeper.TURN_SCHEMA
     assert "herdr-sleeper ask --question" in sleeper.ASK_GATE_REASON and "--todo" in sleeper.ASK_GATE_REASON
 
 
