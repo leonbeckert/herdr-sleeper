@@ -74,6 +74,7 @@ def no_real_processes(monkeypatch: pytest.MonkeyPatch) -> None:
 def no_real_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """claude-account's dir is the live one otherwise: without the launcher, no slot is active."""
     monkeypatch.setattr(sleeper, "ACCOUNTS_DIR", tmp_path / "claude-accounts")
+    monkeypatch.setattr(sleeper, "TICK_RESTARTS", {"n": 0})  # per-tick watcher memory: never one test's into another
 
 
 @pytest.fixture
@@ -13138,3 +13139,30 @@ def test_an_in_place_restart_counts_for_the_tick(fake: FakeHerdr, monkeypatch: p
     got = sleeper.restart_agent(fake.agents[0], None, 0.0, "account a", "account b", "account", sleeper.DEFAULTS,
                                 1_000_000.0)
     assert got == (outcome, None) and sleeper.TICK_RESTARTS["n"] == counted
+
+
+def test_remind_limited_restarts_one_session_per_tick_even_when_the_wake_failed(
+        state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 round 5: after a restart that failed its wake, the loop restarted the next session."""
+    now = 1_000_000.0
+    other = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    accounts(tmp_path, "b")
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"b": {"seven_day": {"used_percentage": 10, "resets_at": now + 86400}, "seen_at": now - 30}}))
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {u: {"slot": "a", "at": now - 3600} for u in (UUID, other)}})
+    agents = [{"pane_id": f"w1:p{i}", "agent": "claude", "agent_status": "idle", "agent_session": {"value": u}}
+              for i, u in enumerate((UUID, other))]
+    tried: list[str] = []
+
+    def failed(agent: dict, *a: Any) -> tuple[str, None]:
+        tried.append(agent["pane_id"])
+        sleeper.TICK_RESTARTS["n"] += 1          # it slept the session: a restart of this tick
+        return "wake failed; left asleep", None
+    monkeypatch.setattr(sleeper, "restart_agent", failed)
+    monkeypatch.setattr(sleeper, "TICK_RESTARTS", {"n": 0})
+    monkeypatch.setattr(sleeper, "RESTART_TRIED", {})
+    sleeper.remind_limited(agents, sleeper.DEFAULTS, now)
+    assert tried == ["w1:p0"]
+    sleeper.TICK_RESTARTS["n"] = 0                # the next tick
+    sleeper.remind_limited(agents, sleeper.DEFAULTS, now + 60)
+    assert tried == ["w1:p0", "w1:p1"]

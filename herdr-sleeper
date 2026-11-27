@@ -12465,6 +12465,9 @@ def after_limit(agent: dict, uuid: object, seq: object, config: dict, now: float
         if early_reset(active, usage, data["hits"], now, data["levels"]):
             data["early"][active] = now
             write_json(LIMITED, data)
+        if TICK_RESTARTS["n"]:  # one restart per tick: remind_limited moves it on a later one
+            event("limit-wait", pane=pane, uuid=uuid, slot=slot, why="another restart this tick")
+            return None
         fresh = wait_until_settled(pane, seq)
         if fresh is None:
             event("limit-wait", pane=pane, uuid=uuid, slot=slot, why="pane did not settle after Enter")
@@ -12526,6 +12529,8 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
                 or now - float(rec.get("tried") or -math.inf) < LIMIT_RETRY_SECONDS):
             continue
         if active and slot and slot != active and slot_room(active, usage, data["hits"], now, data["levels"]):
+            if TICK_RESTARTS["n"]:
+                continue  # one restart per tick: this one moves on a later tick
             if early_reset(active, usage, data["hits"], now, data["levels"]):
                 data["early"][active] = now
                 changed = True
@@ -13592,6 +13597,9 @@ def after_inline_limit(key: str, agent: dict, config: dict, now: float,
     active = active_account()
     if (active and slot and slot not in ("explicit", active)
             and slot_room(active, usage, data["hits"], now, data["levels"])):
+        if TICK_RESTARTS["n"]:  # one restart per tick: remind_limited moves it on a later one
+            event("limit-wait", pane=pane, uuid=uuid, slot=slot, why="another restart this tick")
+            return False, None
         if early_reset(active, usage, data["hits"], now, data["levels"]):
             data["early"][active] = now
             write_json(LIMITED, data)
