@@ -259,7 +259,7 @@ loops. An npm/bun install shows only its runtime to `lsof`, so it is never
 restarted. With claude-account's launcher (see "Subscription slots") a session
 on another slot than the active one is restarted the same way, already
 2 minutes after it went idle; event `restarted` with `kind` `account`),
-`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs` and `limit_monitor` (see "Subscription slots"), `codex_stuck` (see "A Codex pane stuck after its turn"),
+`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs`, `limit_monitor` and `limit_blocker_notify` (see "Subscription slots"), `codex_stuck` (see "A Codex pane stuck after its turn"),
 `auto_resume`, `auto_resume_max_age` and `auto_resume_exclude` (see "Auto-resume after a network or API error"), `ask_gate` (default on; see "Turn-end count and ask gate"), `ask_mirror` (default on: open asks on the owner's phone through moshi-hook), `dry_run` (the watcher and `scan` log `would sleep (dry run)` once per idle stretch
 instead of sleeping), `watcher` (`"plugin"`, the default: hooks spawn and
 heal the watcher; `"external"`: a service manager runs
@@ -1400,6 +1400,33 @@ the last turn of every claude session that is not `working`:
   processing unconfirmed: x is at its weekly limit (slot a, resets Fri 06:00):
   it acts once it moves or the limit resets`. No mail is held: holding it
   would block the restart that frees the session.
+- *v0.1.74 (stage 2):* the watcher moves such a session as it moves one at
+  the menu, with `answer_dialogs` on and not in a dry run. For each incident
+  whose session is live and `idle` or `done`, it runs `after_inline_limit`
+  once (`acted` on the incident, so neither a watcher restart nor the continue
+  note dropping the session's record runs it again):
+  - It records the slot's hit with the incident's own time and weekly reset,
+    and the session in `limited.json` `sessions`, so `remind_limited` takes
+    it from there as for the menu: a retry every 6 h, or the reset note once
+    the slot has room again.
+  - When the active slot is another one and has room, the session is
+    restarted onto it at once through `restart_agent`, with the same checks as
+    every sleep. No key is pressed and nothing settles.
+  - When no slot has room, `limit-wait`, and `limit_monitor` gets its one line
+    per reset window.
+  - Nothing is relaxed: crons, a pending wakeup, background shells, a draft
+    or queued mail refuse the move as they refuse a sleep.
+  - The first refused move of an incident (the first try or a later retry)
+    sends one notice to `limit_blocker_notify` (both minis:
+    `macmini-prd-muc-02/unblocker`; event `limit-blocked`, once per
+    incident). It names the session's place, the refusal, the background
+    shells by executable name (`2 (zsh: python3.13; zsh: find)`, never argv)
+    and the session's cron count.
+  - The incident ends only once the new process's slot is verified (a
+    delegated wake is not the end).
+- *v0.1.74:* both notes end with `If messages reached you while you were at
+  the limit, they are above in this transcript: answer them.` (the menu's
+  too).
 
 ### A Codex pane stuck after its turn (*v0.1.44*, B-485)
 

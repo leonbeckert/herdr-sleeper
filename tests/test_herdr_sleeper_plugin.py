@@ -12878,3 +12878,145 @@ def test_every_incident_ends_a_week_after_its_first_error_and_is_kept_a_week_aft
     assert set(data["inline"]) == {"late", "unknown", "open"}
     sleeper.prune_limited(data, 14 * day + 1)
     assert set(data["inline"]) == {"open"}                                # ended day 7, gone after day 14; open stays
+
+
+
+# ------------------------------------------------- B-493 stage 2: moving a session at the inline limit
+
+def move_setup(fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+               room: bool = True) -> dict[str, Any]:
+    """inline_setup, with slot b active and (room) far from its limit; the agent start goes through
+    the launcher onto b (a new process, pid 102); notes to other sessions are recorded."""
+    ctx: dict[str, Any] = inline_setup(fake, state, tmp_path, monkeypatch)
+    usage = {"a": {"seven_day": {"used_percentage": 100, "resets_at": RESET}, "seen_at": HIT},
+             "b": {"seven_day": {"used_percentage": 20 if room else 100, "resets_at": RESET + 86400}, "seen_at": HIT}}
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(sleeper, "send_note", lambda target, body: notes.append((target, body)))
+    monkeypatch.setattr(sleeper, "RESTART_TRIED", {})
+    real = fake.__call__
+
+    def launcher(*argv: Any, **kw: Any) -> Any:
+        if argv[:2] == ("agent", "start"):
+            fake.agents[0]["pid_hint"] = 102
+            ctx["starts"][102] = ctx["clock"]["t"]
+            accounts(tmp_path, "b", {102: "b"}, written=ctx["clock"]["t"])
+        return real(*argv, **kw)
+    monkeypatch.setattr(sleeper, "herdr", launcher)
+    ctx["notes"] = notes
+    return ctx
+
+
+def test_an_idle_session_at_the_inline_limit_moves_once_onto_the_slot_with_room(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    cfg = {**sleeper.DEFAULTS, "limit_blocker_notify": "macmini-prd-muc-02/unblocker"}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)] and "restarted" in events()   # no key, no menu
+    assert not [c for c in fake.calls if c[:2] == ("pane", "send-keys")]
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["acted"] and not inc.get("retired")                  # retired only once b is verified
+    body = "".join(mailbox_bodies(fake))
+    assert sleeper.CONTINUE_NOTE.format(slot="b") in body and sleeper.LIMIT_MESSAGES_ABOVE in body
+    data = sleeper.read_limited()
+    assert data["sessions"] == {} and data["hits"]["a"] == HIT and data["levels"]["a"]["reset"] == RESET
+    for _ in range(3):                                              # the next ticks, a watcher restart
+        ctx["clock"]["t"] += 60
+        sleeper.LIMIT_CACHE.clear()
+        sleeper.LIMIT_TOKENS.clear()
+        sleeper.RESTART_TRIED.clear()
+        sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)] and ctx["notes"] == []
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["retired_why"] == "runs on slot b"
+
+
+def test_a_delegated_or_failed_move_is_not_a_recovery(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session woke on the same full slot (the launcher still says a): the incident stays open,
+    and it is not acted on twice; remind_limited retries after its cooldown, as for the menu."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    real = sleeper.herdr
+
+    def same_slot(*argv: Any, **kw: Any) -> Any:
+        out = real(*argv, **kw)
+        if argv[:2] == ("agent", "start"):
+            accounts(tmp_path, "b", {102: "a"}, written=ctx["clock"]["t"])
+        return out
+    monkeypatch.setattr(sleeper, "herdr", same_slot)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert "restart-failed" in events()
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert inc["acted"] and not inc.get("retired")
+    assert UUID in sleeper.read_limited()["sessions"]               # left for remind_limited's retry
+    ctx["clock"]["t"] += 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(fake.signals) == 1
+
+
+def test_a_refused_move_sends_one_notice_per_incident(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    fake.workspace_labels["w1"] = "klinikon"
+    fake.tab_labels["w1:t1"] = "mission-control"
+    fake.helpers = {200: "zsh", 300: "zsh"}
+
+    def table() -> dict[int, tuple[int, str]]:
+        t = FakeHerdr.process_table(fake)
+        t[201] = (200, "python3.13")      # a server under one background shell
+        t[301] = (300, "find")
+        t[302] = (301, "find")
+        return t
+    monkeypatch.setattr(sleeper, "process_table", table)
+    cfg = {**sleeper.DEFAULTS, "limit_blocker_notify": "macmini-prd-muc-02/unblocker"}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == []
+    ((target, body),) = ctx["notes"]
+    assert target == "macmini-prd-muc-02/unblocker"
+    assert "klinikon › mission-control" in body and "weekly limit on slot a" in body and "onto slot b" in body
+    assert "shell process(es) still run under the agent" in body
+    assert "2 (zsh: python3.13; zsh: find)" in body and "session crons: 0" in body
+    for _ in range(2):   # later ticks, and remind_limited's retry after its cooldown: still one notice
+        ctx["clock"]["t"] += sleeper.RESTART_COOLDOWN_SECONDS + 60
+        sleeper.watch_tick({}, cfg)
+    assert len(ctx["notes"]) == 1 and len([e for e in inline_events("limit-blocked")]) == 1
+    fake.helpers = {}                     # the shells ended: the next retry moves it
+    monkeypatch.setattr(sleeper, "process_table", fake.process_table)
+    ctx["clock"]["t"] += sleeper.RESTART_COOLDOWN_SECONDS + 60
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)]
+
+
+def test_no_slot_with_room_waits_and_tells_the_monitor(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = move_setup(fake, state, tmp_path, monkeypatch, room=False)
+    cfg = {**sleeper.DEFAULTS, "limit_monitor": "mbp/dev-mini-setup", "limit_blocker_notify": "x/unblocker"}
+    for _ in range(3):
+        sleeper.watch_tick({}, cfg)
+        ctx["clock"]["t"] += 60
+    assert fake.signals == [] and "limit-wait" in events()
+    assert [t for t, _b in ctx["notes"]] == ["mbp/dev-mini-setup"]      # once; no blocker notice (nothing refused)
+    ctx["clock"]["t"] = RESET + 60                                        # slot a's own reset: the reset note
+    sleeper.watch_tick({}, cfg)
+    body = "".join(mailbox_bodies(fake))
+    assert sleeper.RESET_NOTE.format(slot="a") in body and sleeper.LIMIT_MESSAGES_ABOVE in body
+
+
+def test_inline_moves_follow_answer_dialogs_and_dry_run(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    move_setup(fake, state, tmp_path, monkeypatch)
+    for cfg in ({**sleeper.DEFAULTS, "answer_dialogs": False}, {**sleeper.DEFAULTS, "dry_run": True}):
+        sleeper.watch_tick({}, cfg)
+    assert fake.signals == [] and sleeper.read_limited()["sessions"] == {}
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert not inc.get("acted")                                           # recorded and shown, not acted on
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert fake.signals == [(101, signal.SIGTERM)]
+
+
+def test_limit_blocker_notify_config_is_checked(state: Path) -> None:
+    sleeper.CONFIG_FILE.write_text('limit_blocker_notify = "macmini-prd-muc-02/unblocker"\nexclude = []\n')
+    assert sleeper.load_config()[0]["limit_blocker_notify"] == "macmini-prd-muc-02/unblocker"
+    sleeper.CONFIG_FILE.write_text('limit_blocker_notify = "-oProxyCommand=x"\nexclude = []\n')
+    with pytest.raises(sleeper.ConfigError, match="limit_blocker_notify"):
+        sleeper.load_config()
