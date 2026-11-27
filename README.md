@@ -1407,8 +1407,10 @@ the last turn of every claude session that is not `working`:
   note dropping the session's record runs it again):
   - It records the slot's hit with the incident's own time and weekly reset,
     and the session in `limited.json` `sessions`, so `remind_limited` takes
-    it from there as for the menu: a retry every 6 h, or the reset note once
-    the slot has room again.
+    it from there as for the menu: a refused move is tried again every 5
+    minutes (`tried` on the record, on disk; this spacing holds for the menu
+    path too, which used to retry each tick), a move that went through not
+    before 6 h, and the reset note once the slot has room again.
   - When the active slot is another one and has room, the session is
     restarted onto it at once through `restart_agent`, with the same checks as
     every sleep. No key is pressed and nothing settles.
@@ -1423,7 +1425,10 @@ the last turn of every claude session that is not `working`:
     shells by executable name (`2 (zsh: python3.13; zsh: find)`, never argv)
     and the session's cron count.
   - The incident ends only once the new process's slot is verified (a
-    delegated wake is not the end).
+    delegated wake is not the end). The continue note drops the session's
+    record as the restart starts; an incident still open 5 minutes after it
+    was acted on with no record left (a wake that came back on the old slot)
+    is acted on again. At most one restart is attempted per tick.
 - *v0.1.74:* both notes end with `If messages reached you while you were at
   the limit, they are above in this transcript: answer them.` (the menu's
   too).

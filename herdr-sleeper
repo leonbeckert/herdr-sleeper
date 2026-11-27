@@ -12073,6 +12073,7 @@ DIALOG_ACT_FOCUSED_SECONDS = 300       # ... and a focused pane (someone may be 
 LIMIT_SETTLE_SECONDS = 10              # how long after Enter the pane may take to report idle
 LIMIT_KEEP_SECONDS = 7 * 86400         # limited.json forgets a session or a hit after this
 WEEK_SECONDS = 7 * 86400               # an inline weekly-limit error older than this is past its reset
+LIMIT_RETRY_SECONDS = 300              # a refused or unverified move of a limited session is tried again after this
 MENU_TAIL_LINES = 20                   # a dialog's text must be this close to the bottom of the screen
 DIALOG_SEEN: dict[str, dict] = {}      # pane -> {seq, kind, first}: per-process watcher memory
 NOTE_JOBS: list[subprocess.Popen] = []  # detached `deliver` runs to the monitor session
@@ -12514,7 +12515,8 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
         if isinstance(rec.get("owed"), dict):
             continue  # moved or reset already; only its note is owed (pay_owed_limit_notes)
         slot = rec.get("slot")
-        if now - float(rec.get("at") or 0) < 60 or now - RESTART_TRIED.get(uuid, -math.inf) < RESTART_COOLDOWN_SECONDS:
+        if (now - float(rec.get("at") or 0) < 60 or now - RESTART_TRIED.get(uuid, -math.inf) < RESTART_COOLDOWN_SECONDS
+                or now - float(rec.get("tried") or -math.inf) < LIMIT_RETRY_SECONDS):
             continue
         if active and slot and slot != active and slot_room(active, usage, data["hits"], now, data["levels"]):
             if early_reset(active, usage, data["hits"], now, data["levels"]):
@@ -12527,6 +12529,7 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
                                                config, now)
             if not outcome.startswith(("refused", "wake failed", "restart failed", "woken, but")):
                 return delegated  # restart_agent queued the continue note
+            note_move_tried(uuid, now)
             if isinstance(rec.get("inline"), str):  # the incident's one notice, if its first move went through
                 limit_blocked(rec["inline"], agent, outcome, active, config, now)
             data = read_limited()
@@ -13546,22 +13549,25 @@ def session_limit(agent: dict | None, uuid: str, now: float) -> dict | None:
 
 
 
-def after_inline_limit(key: str, agent: dict, config: dict, now: float) -> dict | None:
+def after_inline_limit(key: str, agent: dict, config: dict, now: float,
+                       again: bool = False) -> tuple[bool, dict | None]:
     """An inline-limit incident on an idle session (B-493 stage 2): what after_limit does once
     option 1 was taken, minus the key and the settling, with the incident's own time and seven_day
     reset as the slot's hit. Records the session in `sessions` (remind_limited retries the move
     and sends the reset note, as for the menu), restarts it onto the active slot when that has
     room, else waits and tells the monitor when no slot has any. Once per incident: `acted` is on
     the incident (on disk), so neither the continue note dropping the session record nor a watcher
-    restart runs it again. A refused move sends the incident's one notice (limit_blocked)."""
+    restart runs it again; `again` (tend_inline_moves) is a retry of an incident whose move was not
+    verified. A refused move sends the incident's one notice (limit_blocked). Returns (whether a
+    restart was attempted, the entry to confirm outside the lock)."""
     pane = agent["pane_id"]
     data = read_limited()
     inc = data["inline"].get(key)
-    if not isinstance(inc, dict) or inc.get("acted") or not open_incident(inc, now):
-        return None
+    if not isinstance(inc, dict) or (inc.get("acted") and not again) or not open_incident(inc, now):
+        return False, None
     if config["dry_run"]:
         note_skip(pane, "would move a session at its weekly limit (dry run)")
-        return None
+        return False, None
     uuid, slot, at = str(inc.get("uuid")), inc.get("slot"), float(inc.get("at") or now)
     usage = read_usage()
     inc["acted"] = now
@@ -13574,7 +13580,7 @@ def after_inline_limit(key: str, agent: dict, config: dict, now: float) -> dict 
         data["sessions"][uuid] = {"slot": slot, "at": at, "pane": pane, "name": agent.get("name"), "inline": key}
     prune_limited(data, now)
     write_json(LIMITED, data)
-    event("limit-inline-act", uuid=uuid, pane=pane, name=agent.get("name"), slot=slot)
+    event("limit-inline-act", uuid=uuid, pane=pane, name=agent.get("name"), slot=slot, again=again)
     active = active_account()
     if (active and slot and slot not in ("explicit", active)
             and slot_room(active, usage, data["hits"], now, data["levels"])):
@@ -13585,30 +13591,61 @@ def after_inline_limit(key: str, agent: dict, config: dict, now: float) -> dict 
                                            config, now)
         if not outcome.startswith(("restarted", "wake delegated")):
             event("limit-wait", pane=pane, uuid=uuid, slot=slot, why=outcome)
+            note_move_tried(uuid, now)
             limit_blocked(key, agent, outcome, active, config, now)
-        return delegated
+        return True, delegated
     slots = sorted({*usage.keys(), *(s for s in (slot, active) if s and s != "explicit")})
     slots = [s for s in slots if ACCOUNT_SLOT.fullmatch(str(s))]
     room = [s for s in slots if slot_room(s, usage, data["hits"], now, data["levels"])]
     event("limit-wait", pane=pane, uuid=uuid, slot=slot, active=active, room=room)
     if not room and slots:
         note_monitor(slots, usage, data, config, now)
-    return None
+    return False, None
+
+
+def back_on_slot(agent: dict, inc: dict) -> bool:
+    """Whether the session runs a process started since the incident was acted on, verifiably on the
+    incident's own slot (a move that came back there). Unknown is no: a slow report is not a retry."""
+    present, _argv, pid = agent_process(agent["pane_id"], "claude")
+    if present is not True or not isinstance(pid, int):
+        return False
+    start = process_start(pid)
+    return (start is not None and start >= float(inc.get("acted") or 0) - 2
+            and session_account(pid) == inc.get("slot"))
+
+
+def note_move_tried(uuid: str, now: float) -> None:
+    """A refused move of a limited session: its record waits LIMIT_RETRY_SECONDS (on disk, so a watcher
+    restart does not try it at once) before remind_limited tries again; RESTART_TRIED counts only
+    moves that went through."""
+    data = read_limited()
+    rec = data["sessions"].get(uuid)
+    if isinstance(rec, dict):
+        rec["tried"] = now
+        write_json(LIMITED, data)
 
 
 def tend_inline_moves(agents: list[dict], config: dict, now: float) -> dict | None:
-    """Watcher, under the lock: after_inline_limit for each open incident not acted on yet whose
-    session is live and idle; at most one restart per tick (its stub wake is awaited outside the lock)."""
+    """Watcher, under the lock: after_inline_limit for each open incident whose session is live and
+    idle, once; again (LIMIT_RETRY_SECONDS after the last act) for an incident still open whose
+    session record is gone: the continue note drops it as the restart starts, before the new slot
+    is verified (a delegated wake that came back on the old slot). While the record is there,
+    remind_limited retries. At most one restart attempt per tick (a delegated one's stub wake is
+    awaited outside the lock)."""
     if not config["answer_dialogs"]:
         return None
     data = read_limited()
     by_uuid = {(a.get("agent_session") or {}).get("value"): a for a in agents if a.get("agent") == "claude"}
     for uuid, (key, inc) in sorted(open_incidents(data, now).items(), key=lambda kv: float(kv[1][1].get("at") or 0)):
         agent = by_uuid.get(uuid)
-        if inc.get("acted") or agent is None or agent.get("agent_status") not in SLEEPABLE_STATUSES:
+        if agent is None or agent.get("agent_status") not in SLEEPABLE_STATUSES:
             continue
-        restarting = after_inline_limit(key, agent, config, now)
-        if restarting is not None:
+        again = bool(inc.get("acted"))
+        if again and (uuid in data["sessions"] or now - float(inc["acted"]) < LIMIT_RETRY_SECONDS
+                      or not back_on_slot(agent, inc)):
+            continue
+        attempted, restarting = after_inline_limit(key, agent, config, now, again=again)
+        if attempted:
             return restarting
     return None
 
@@ -13666,7 +13703,8 @@ def limit_blocked(key: str, agent: dict, refusal: str, active: str | None, confi
                           f"({'resets ' + reset_label(inc.get('reset')) if inc.get('reset') else 'reset unknown'}) "
                           f"and was not moved onto slot {active or '?'}: {refusal}. Background shells: {shells}; "
                           f"session crons: {crons}. herdr-sleeper retries the move every "
-                          f"{RESTART_COOLDOWN_SECONDS // 3600} h; it moves once these end. One notice per incident (B-493).")
+                          f"{LIMIT_RETRY_SECONDS // 60} minutes and moves it once these end; this is the "
+                          "incident's one notice (B-493).")
 
 
 def stalled_turn(uuid: str, now: float) -> Stall | None:

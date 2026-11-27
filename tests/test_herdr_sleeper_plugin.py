@@ -634,7 +634,7 @@ def test_load_config_precedence(state: Path, monkeypatch: pytest.MonkeyPatch) ->
                       "poll_seconds": 60, "notify": True, "wake_on_focus": True, "dry_run": False,
                       "watcher": "plugin", "max_live": 0, "pressure_idle_hours": 0.5, "wake_refuse_from": [], "never_show": [],
                       "restart_outdated": False, "machine": "", "machine_aliases": [],
-                      "answer_dialogs": True, "limit_monitor": "", "codex_stuck": True, "auto_resume": True,
+                      "answer_dialogs": True, "limit_monitor": "", "limit_blocker_notify": "", "codex_stuck": True, "auto_resume": True,
                       "auto_resume_max_age_hours": 24.0, "auto_resume_exclude": [], "ask_gate": True,
                       "ask_mirror": True, "mail_only": False, "untrusted": [], "spool_to": [], "spool_from": [],
                       "spool_allow": [], "spool_banner": ""}
@@ -13020,3 +13020,72 @@ def test_limit_blocker_notify_config_is_checked(state: Path) -> None:
     sleeper.CONFIG_FILE.write_text('limit_blocker_notify = "-oProxyCommand=x"\nexclude = []\n')
     with pytest.raises(sleeper.ConfigError, match="limit_blocker_notify"):
         sleeper.load_config()
+
+
+def test_a_delegated_move_that_comes_back_on_the_old_slot_is_tried_again(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 P1: the continue note dropped the session record as the delegated wake started;
+    the stub then resumed on the old slot, and nothing tried again."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    tries: list[float] = []
+
+    def delegated(agent: dict, *a: Any) -> tuple[str, dict]:
+        tries.append(ctx["clock"]["t"])
+        sleeper.continue_after_account_restart(UUID, "account b")       # what restart_agent does on DELEGATED
+        fake.agents[0]["pid_hint"] = 100 + len(tries) + 1               # the stub resumes ... on slot a
+        ctx["starts"][fake.agents[0]["pid_hint"]] = ctx["clock"]["t"] + 5
+        accounts(tmp_path, "b", {fake.agents[0]["pid_hint"]: "a"}, written=ctx["clock"]["t"] + 5)
+        return "wake delegated to the stub", {"pane_id": "w1:p1"}
+    monkeypatch.setattr(sleeper, "restart_agent", delegated)
+    monkeypatch.setattr(sleeper, "await_stub_wake", lambda entry: True)
+    for _ in range(5):                                                   # 60 s ticks: not before 5 minutes
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+        ctx["clock"]["t"] += 60
+    assert len(tries) == 1 and sleeper.read_limited()["sessions"] == {}
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(tries) == 2                                               # back on a, verified: moved again
+    (inc,) = sleeper.read_limited()["inline"].values()
+    assert not inc.get("retired") and inline_events("limit-inline-act")[-1]["again"] is True
+
+
+def test_a_refused_move_is_tried_again_every_five_minutes_not_every_tick(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 P2: a refusal set no cooldown, so remind_limited tried again on every tick."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    tries: list[float] = []
+
+    def refused(agent: dict, *a: Any) -> tuple[str, None]:
+        tries.append(ctx["clock"]["t"])
+        return "refused: 1 shell process(es) still run under the agent (background task)", None
+    monkeypatch.setattr(sleeper, "restart_agent", refused)
+    for _ in range(11):
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+        ctx["clock"]["t"] += 60
+    assert [t - tries[0] for t in tries] == [0, 300, 600]
+    sleeper.RESTART_TRIED.clear()                                         # a watcher restart: the spacing is on disk
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert len(tries) == 3
+
+
+def test_inline_moves_attempt_one_restart_per_tick(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex 01a21d86 P2: a restart that went through synchronously returned no entry, and the loop
+    went on to the next session under the lock."""
+    other = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    now = HIT + 60
+    accounts(tmp_path, "b")
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"b": {"seven_day": {"used_percentage": 10, "resets_at": RESET + 86400}, "seen_at": HIT}}))
+    incs = {f"{u}:a:{int(RESET)}": {"uuid": u, "slot": "a", "reset": RESET, "at": HIT + i, "pid": 101,
+                                    "pid_start": HIT - 3600, "pane": f"w1:p{i}", "seen": now}
+            for i, u in enumerate((UUID, other))}
+    sleeper.write_json(sleeper.LIMITED, {"inline": incs})
+    agents = [{"pane_id": f"w1:p{i}", "agent": "claude", "agent_status": "idle", "agent_session": {"value": u}}
+              for i, u in enumerate((UUID, other))]
+    tried: list[str] = []
+    monkeypatch.setattr(sleeper, "restart_agent",
+                        lambda agent, *a: (tried.append(agent["pane_id"]), ("restarted", None))[1])
+    assert sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now) is None
+    assert tried == ["w1:p0"]
+    sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now + 60)
+    assert tried == ["w1:p0", "w1:p1"]
