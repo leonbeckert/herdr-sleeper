@@ -12730,3 +12730,33 @@ def test_a_limit_on_the_new_slot_seen_in_the_tick_that_ends_the_old_one(fake: Fa
     sleeper.watch_tick({}, sleeper.DEFAULTS)                          # ends a, opens b in the same tick
     incs = {i["slot"]: i for i in sleeper.read_limited()["inline"].values()}
     assert incs["a"]["retired_why"] == "runs on slot b" and not incs["b"].get("retired")
+
+
+def test_delivery_applies_recovery_boundaries_before_the_watcher_ticks(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """Codex 01a21d75 round 3: an ended incident does not hide a fresh limit on the new slot, and an
+    expired one keeps its old error from counting again, both before the watcher wrote anything."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch, said(HIT - 60),
+                       limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    t = ctx["clock"]["t"]
+    fake.agents[0]["pid_hint"] = 102                                  # onto b, and b's limit too, no tick since
+    ctx["starts"][102] = t + 100
+    accounts(tmp_path, "b", {102: "b"}, written=t + 100)
+    write_transcript(state, said(HIT - 60), limit_line(HIT, "You've hit your weekly limit · resets soon"),
+                     said(t + 190), limit_line(t + 200, "You've hit your weekly limit · resets Nov 28 at 6am (Europe/Berlin)",
+                                               err="5ab1e00d"))
+    ctx["clock"]["t"] = t + 300
+    capsys.readouterr()
+    assert deliver(monkeypatch, "a", body="hi", msg_id="m1") == 0
+    assert "at its weekly limit (slot b," in capsys.readouterr().out
+    # back to the first state: a's fallback reset passed, usage moved on, the watcher has not ticked
+    fake.agents[0]["pid_hint"] = 101
+    write_transcript(state, said(HIT - 60), limit_line(HIT, "You've hit your weekly limit · resets soon"))
+    sleeper.LIMIT_CACHE.clear()
+    ctx["clock"]["t"] = RESET + 60
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(
+        {"a": {"seven_day": {"used_percentage": 3, "resets_at": RESET + 7 * 86400}, "seen_at": RESET + 30}}))
+    assert deliver(monkeypatch, "a", body="again", msg_id="m2") == 0
+    assert "delivered msg m2 to a" in capsys.readouterr().out

@@ -13389,6 +13389,15 @@ def attribute_limit(agent: dict, lim: InlineLimit, usage: dict, now: float) -> d
             "pid_start": start, "pane": agent["pane_id"], "name": agent.get("name"), "seen": now}
 
 
+def incident_end(inc: dict, now: float) -> float | None:
+    """When an incident ended: its recorded retirement, else its reset once that passed (before the
+    watcher wrote it), else None (open)."""
+    if inc.get("retired"):
+        return float(inc["retired"])
+    reset = inc.get("reset")
+    return float(reset) if isinstance(reset, (int, float)) and reset <= now else None
+
+
 def new_incident(data: dict, agent: dict, lim: InlineLimit, usage: dict, now: float) -> dict | None:
     """attribute_limit, minus an error that was there before an incident of this session on the same
     slot ended (whatever its key: a fallback reset moves with usage.json): only a newer error is a new
@@ -13397,9 +13406,10 @@ def new_incident(data: dict, agent: dict, lim: InlineLimit, usage: dict, now: fl
     if inc is None or lim.at is None:
         return None
     for old in data["inline"].values():
-        if (isinstance(old, dict) and old.get("uuid") == inc["uuid"] and old.get("slot") == inc["slot"]
-                and float(old.get("retired") or 0) >= lim.at):
-            return None
+        if isinstance(old, dict) and old.get("uuid") == inc["uuid"] and old.get("slot") == inc["slot"]:
+            end = incident_end(old, now)
+            if end is not None and end >= lim.at:
+                return None
     return inc
 
 
@@ -13504,7 +13514,9 @@ def session_limit(agent: dict | None, uuid: str, now: float) -> dict | None:
     if agent is None or agent.get("agent") != "claude":
         return None
     if hit is not None:  # the watcher may not have seen the move or the reply yet
-        return None if incident_over(hit[1], agent, now) else hit[1]
+        if not incident_over(hit[1], agent, now):
+            return hit[1]
+        hit[1]["retired"] = now  # in this copy only: over, so its errors are old; a newer one still counts
     lim = inline_limit(uuid)
     return new_incident(data, agent, lim, read_usage(), now) if lim.state == "limited" else None
 
