@@ -6118,6 +6118,124 @@ def test_background_wait_is_claude_only(fake: FakeHerdr) -> None:
     assert not sleeper.mail_ready_status(blocked, BG_WAIT_SCREEN.format(composer=""), read_screen=False)
 
 
+# Claude Code since about 2.1.3xx once the turn is over while a workflow runs (ci-cd, mini2
+# 2026-11-30): no spinner over the composer any more, only the footer's task rows; Herdr's title
+# rule still says `working`, so two ask answers waited behind a 45-minute workflow.
+BG_FOOTER_SCREEN = (
+    "  - Branch docs/release-tools-plan is pushed.\n\n"
+    + "─" * 80 + "\n❯ {composer}\n" + "─" * 80 + "\n"
+    "  acct a · 7d 23% ↻Fri 06:00\n"
+    "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent\n\n"
+    "  ◯ release-tools-wp-build  ▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱  1/2 · 43m33s · ↓ 312.0k tokens\n")
+
+
+def rec(kind: str, **fields: object) -> str:
+    return json.dumps({"type": kind, "timestamp": "2026-11-30T14:01:23.240Z", **fields}) + "\n"
+
+
+ENDED = [rec("assistant", message={"role": "assistant", "stop_reason": "end_turn", "content": []}),
+         rec("system", subtype="stop_hook_summary"), rec("system", subtype="turn_duration"),
+         rec("last-prompt"), rec("ai-title"), rec("permission-mode")]   # bookkeeping after the end is skipped
+
+
+def turn_ended(state: Path, *after: str) -> Path:
+    """The session's transcript after a turn that really ended (Claude Code's turn_duration), then `after`."""
+    (state / "projects" / "proj").mkdir(parents=True, exist_ok=True)
+    return write_transcript(state, rec("user", message={"role": "user", "content": "go"}), *ENDED, *after)
+
+
+def turn_started() -> None:
+    marker = sleeper.turn_marker(UUID)
+    assert marker is not None
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"origin": "relay", "chain": "relay", "ts": 1.0}))
+
+
+def test_mail_goes_into_a_claude_pane_whose_turn_ended_behind_a_workflow(fake: FakeHerdr, state: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    fake.agents[0]["agent_status"] = "working"
+    fake.screen = BG_FOOTER_SCREEN.format(composer="")
+    assert not sleeper.background_wait(fake.screen) and sleeper.background_work(fake.screen)
+    assert deliver(monkeypatch, "a") == 3 and prompts(fake) == []   # no transcript: the turn may still run
+    turn_ended(state)
+    sleeper.flush_mail(fake.agents)
+    assert len(prompts(fake)) == 1 and sleeper.pending_mail(UUID) == []
+
+
+@pytest.mark.parametrize("case", ["prompt since", "gate blocked", "turn without a prompt hook", "half-written record",
+                                  "no background work", "turn line", "draft"])
+def test_mail_waits_unless_the_turn_record_and_the_screen_both_say_the_prompt_waits(
+        fake: FakeHerdr, state: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    fake.agents[0]["agent_status"] = "working"
+    fake.screen = BG_FOOTER_SCREEN.format(composer="")
+    after = {
+        # the ask gate blocked the Stop: stop_hook_summary without turn_duration, the turn goes on (Codex 01a22cee)
+        "gate blocked": [rec("assistant", message={"role": "assistant", "stop_reason": "end_turn", "content": []}),
+                         rec("attachment", attachment={"type": "hook_blocking_error"}),
+                         rec("system", subtype="stop_hook_summary")],
+        # a scheduled task starts a turn with no UserPromptSubmit: no marker, but the transcript moves on (Codex 01a22cee)
+        "turn without a prompt hook": [rec("system", subtype="scheduled_task_fire"),
+                                       rec("user", message={"role": "user", "content": "tick"})],
+        "half-written record": ['{"type": "user", "message": {"role": "us'],
+    }.get(case, [])
+    turn_ended(state, *after)
+    if case == "prompt since":
+        turn_started()
+    elif case == "no background work":
+        fake.screen = fake.screen.split("  ⏵⏵")[0] + "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+    elif case == "turn line":
+        fake.screen = fake.screen.replace("is pushed.\n\n", "is pushed.\n✻ Crunching… (12s · ↓ 1.2k tokens · esc to interrupt)\n\n")
+    elif case == "draft":
+        fake.screen = BG_FOOTER_SCREEN.format(composer="half a thought")
+    assert deliver(monkeypatch, "a") == 3 and prompts(fake) == []
+    assert len(sleeper.pending_mail(UUID)) == 1
+
+
+def test_turn_over_needs_a_session_id_its_transcript_and_no_open_turn(state: Path) -> None:
+    assert not sleeper.turn_over(None) and not sleeper.turn_over("not a uuid")
+    assert not sleeper.turn_over(UUID)                       # no transcript
+    path = turn_ended(state)
+    assert sleeper.turn_over(UUID)
+    turn_started()
+    assert not sleeper.turn_over(UUID)                       # a prompt went in, not yet in the transcript
+    sleeper.turn_marker(UUID).unlink()
+    path.write_text(path.read_text() + rec("assistant", isSidechain=True))
+    assert sleeper.turn_over(UUID)                           # a subagent's record is not the main chain
+    path.write_text(path.read_text() + rec("queue-operation", operation="enqueue"))
+    assert not sleeper.turn_over(UUID)                       # a prompt waits in Claude's own queue
+
+
+QUEUED = rec("queue-operation", operation="enqueue")
+TOOK = rec("queue-operation", operation="dequeue")
+
+
+@pytest.mark.parametrize(("body", "closed"), [
+    ([*ENDED], True),
+    ([*ENDED, rec("system", subtype="away_summary"), rec("cost-state")], True),     # idle recap and bookkeeping
+    ([*ENDED, rec("api-request-blob"), rec("api-request", querySource="repl_main_thread")], False),  # Codex 01a22cee
+    ([*ENDED, rec("some-new-kind")], False),                                         # unknown records count as a turn
+    ([QUEUED, *ENDED], False),                     # a prompt queued in the ended turn, never taken: it runs next
+    ([QUEUED, TOOK, *ENDED], True),
+    ([rec("system", subtype="turn_duration"), QUEUED, TOOK, QUEUED, *ENDED], False),
+    ([QUEUED, rec("system", subtype="turn_duration"), *ENDED], True),  # an older turn's queue is that turn's business
+    ([rec("system", subtype="turn_duration"), '{"type": "queue-operation", "oper\n', *ENDED], False),  # Codex 01a22cee r3
+])
+def test_turn_closed_reads_the_end_of_the_main_chain(state: Path, body: list[str], closed: bool) -> None:
+    (state / "projects" / "proj").mkdir(parents=True, exist_ok=True)
+    path = write_transcript(state, rec("user", message={"role": "user", "content": "go"}), *body)
+    assert sleeper.turn_closed(path) is closed
+
+
+def test_turn_closed_needs_the_whole_ended_turn_in_its_tail(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (state / "projects" / "proj").mkdir(parents=True, exist_ok=True)
+    big = rec("user", message={"role": "user", "content": "x" * 4000})
+    path = write_transcript(state, rec("system", subtype="turn_duration"), big, *ENDED)
+    monkeypatch.setattr(sleeper, "TURN_TAIL_BYTES", (1000,))
+    assert not sleeper.turn_closed(path)          # the turn's start is cut off: a queued prompt can't be ruled out
+    monkeypatch.setattr(sleeper, "TURN_TAIL_BYTES", (1000, 100_000))
+    assert sleeper.turn_closed(path)              # the longer read sees it whole
+
+
 def test_a_displaced_row_answers_to_its_session_id_only(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
                                                          capsys: pytest.CaptureFixture[str]) -> None:
     """mini2 wake-w3-p3, 2026-11-10..13: deliveries by the pane's wake name went into a displaced

@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.74"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.75"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -1517,10 +1517,120 @@ def background_wait(screen: str | None) -> bool:
     return False
 
 
+def turn_running_cue(screen: str | None) -> bool:
+    """True when the nearest line over the composer box says a turn runs ("✻ Crunching… (12s ·
+    esc to interrupt)"), or the screen can't be read. Only that one line counts, as in background_wait."""
+    if screen is None:
+        return True
+    lines = [ln for ln in (strip_ansi(x).strip() for x in screen.splitlines()) if ln]
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].startswith(PROMPT_GLYPHS):
+            if idx < 2 or not is_box_top(lines[idx - 1]):
+                return True
+            return "esc to interrupt" in lines[idx - 2]
+    return True
+
+
+TURN_TAIL_BYTES = (256 * 1024, 4 * 1024 * 1024)   # turn_closed reads this much of a transcript's end, then more
+# Records Claude Code writes while a session sits idle after a turn (counted over this mini's last 200
+# transcripts, 2026-11-30: 173 idle tails held only these). Any other record after `turn_duration`
+# (api-request and api-request-blob of the next main-thread call, an unknown new kind) counts as a turn.
+IDLE_BOOKKEEPING = frozenset({
+    "last-prompt", "cost-state", "permission-mode", "mode", "session-owner", "data-flow-records",
+    "data-flow-incomplete", "atis-latch", "agent-name", "custom-title", "ai-title", "tools-used",
+    "derived-from", "pr-link", "file-history-snapshot", "summary"})
+IDLE_SYSTEM = frozenset({"away_summary"})   # the recap written for an owner coming back to an idle session
+
+
+def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
+    """turn_closed over one tail: True/False, or None when the tail is cut before the ended turn's
+    own start, so a prompt queued in it can't be ruled out."""
+    end = None
+    for idx in range(len(lines) - 1, -1, -1):
+        rec = _json_record(lines[idx])
+        if rec is None:
+            if lines[idx].strip() and not (idx == 0 and truncated):
+                return False   # half written: it may be the record that opens a turn
+            continue
+        if rec.get("isSidechain"):
+            continue
+        kind = rec.get("type")
+        if kind == "system" and rec.get("subtype") == "turn_duration":
+            end = idx
+            break
+        if kind in IDLE_BOOKKEEPING or (kind == "system" and rec.get("subtype") in IDLE_SYSTEM):
+            continue
+        return False
+    if end is None:
+        return None if truncated else False
+    # A prompt queued during the turn that just ended and never taken runs next (last_turn_end does the
+    # same balance): back to the turn before it, every enqueue needs its dequeue or remove.
+    closed = 0
+    for idx in range(end - 1, -1, -1):
+        rec = _json_record(lines[idx])
+        if rec is None:
+            if lines[idx].strip() and not (idx == 0 and truncated):
+                return False   # a damaged record may be the enqueue that is still waiting
+            continue
+        if rec.get("isSidechain"):
+            continue
+        kind = rec.get("type")
+        if kind == "system" and rec.get("subtype") == "turn_duration":
+            return True
+        if kind == "queue-operation":
+            op = rec.get("operation")
+            if op in ("dequeue", "remove"):
+                closed += 1
+            elif op == "enqueue" and closed:
+                closed -= 1
+            else:
+                return False
+    return None if truncated else True
+
+
+def turn_closed(path: Path | None) -> bool:
+    """True when the session's transcript ends with a turn that has really ended and nothing since:
+    its last main-chain record that is not idle bookkeeping is Claude Code's `system`/`turn_duration`,
+    which it writes after the Stop hooks once the turn is over (a Stop the ask gate blocks leaves
+    only `stop_hook_summary`, and the turn carries on), and no prompt queued in that turn waits. Any
+    turn since, with or without a prompt hook (a scheduled task's `scheduled_task_fire`, the next
+    main-thread api-request, a notification, an attachment, a queued prompt), comes after it. A
+    damaged record, a tail that can't show the ended turn whole, or no transcript is not closed."""
+    if path is None:
+        return False
+    for want in TURN_TAIL_BYTES:
+        try:
+            with path.open("rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                start = max(0, size - want)
+                fh.seek(start)
+                lines = fh.read().splitlines()
+        except OSError:
+            return False
+        got = _turn_closed_in(lines, start > 0)
+        if got is not None:
+            return got
+    return False
+
+
+def turn_over(uuid: object) -> bool:
+    """The session's last turn has ended and no new one has begun: no turn marker (its
+    UserPromptSubmit hook writes one before the prompt reaches the transcript, its Stop consumes
+    it) and the transcript closes with `turn_duration` (turn_closed)."""
+    marker = turn_marker(str(uuid or ""))
+    if marker is None or marker.exists():
+        return False
+    return turn_closed(transcript_for(str(uuid)))
+
+
 def mail_ready_status(agent: dict, screen: str | None = None, read_screen: bool = True) -> bool:
     """May mail go into this agent as far as its status goes: idle or done, or a Claude pane that
     is `working` only because background work runs while its prompt waits (md-verteidigung,
-    mini2 2026-11-11, held 13 min behind a workflow)."""
+    mini2 2026-11-11, held 13 min behind a workflow). Claude Code once showed that as a spinner
+    over the composer (background_wait); since about 2.1.3xx it shows only the footer's task rows
+    while Herdr's title rule still says `working` (ci-cd, mini2 2026-11-30: two ask answers held
+    behind a workflow): then the session's transcript and turn marker (turn_over), the footer's
+    background work and no running-turn line over the composer together say the prompt waits."""
     status = agent.get("agent_status")
     if status in SLEEPABLE_STATUSES:
         return True
@@ -1528,7 +1638,10 @@ def mail_ready_status(agent: dict, screen: str | None = None, read_screen: bool 
         return False
     if screen is None and read_screen:
         screen = herdr_screen(agent["pane_id"])
-    return background_wait(screen)
+    if background_wait(screen):
+        return True
+    return (background_work(screen) is not None and not turn_running_cue(screen)
+            and turn_over((agent.get("agent_session") or {}).get("value")))
 
 
 BG_ITEM = re.compile(r"^(\d+) (monitor|shell)s?$")

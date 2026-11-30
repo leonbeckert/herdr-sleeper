@@ -89,6 +89,14 @@ Mail also goes into a Claude pane that Herdr reports as `working` only because b
 shells or workflows still run while its prompt waits (*v0.1.20*): the line over the composer reads
 `✻ Waiting for … to finish` and the composer is empty. A running turn, a draft or an open menu still
 hold it. The background-task panel under the composer (`⏺ main`, one row per task) counts as footer.
+Newer Claude Code shows no such line, only the footer's task rows (`◯ <workflow>  ▰▰▱  1/2 · 43m · ↓ 312k
+tokens`); since *v0.1.75* such a pane takes mail when its turn is over by the session's own record: no
+turn marker (a prompt went in) and the transcript's last main-chain record, idle bookkeeping aside, is
+Claude Code's `turn_duration` (written once a turn has really ended; a Stop the ask gate blocks leaves
+none), with no prompt queued in that turn left untaken. The footer must show background work and the
+line over the composer must be no running turn (`esc to interrupt`). A record it does not know, a cut
+or damaged tail, or no transcript keeps the mail waiting (ci-cd, mini2 2026-11-30: two ask answers held
+behind a workflow).
 A colour code the terminal mis-parsed can leave its tail (`;2;136;136;136m`) in front of the rule under
 the composer and make that rule wrap onto a second line; both still count as the rule (*v0.1.28*).
 Only a rule behind such a remnant wraps, onto one line: two plain rules under the prompt are a draft's
