@@ -20,7 +20,7 @@ import sys
 import time
 import types
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -5660,7 +5660,7 @@ def test_remind_keeps_a_reset_note_when_a_later_session_restarts(fake: FakeHerdr
     agents = [{"pane_id": f"w1:p{i}", "agent": "claude", "agent_status": "idle", "agent_session": {"value": u}}
               for i, u in enumerate((UUID, on_a))]
 
-    def restart(agent: dict, *a: Any) -> tuple[str, None]:
+    def restart(agent: dict, *a: Any, **kw: Any) -> tuple[str, None]:
         data = sleeper.read_limited()
         data["sessions"].pop(agent["agent_session"]["value"], None)
         sleeper.write_json(sleeper.LIMITED, data)
@@ -13050,6 +13050,52 @@ def test_an_idle_session_at_the_inline_limit_moves_once_onto_the_slot_with_room(
     assert inc["retired_why"] == "runs on slot b"
 
 
+def _at(t: float) -> str:
+    return sleeper.dt.datetime.fromtimestamp(t, sleeper.dt.timezone.utc).isoformat()
+
+
+@pytest.mark.parametrize("timer,why", [
+    (lambda: _tool("CronCreate", _at(HIT - 1800), cron="13 * * * *", recurring=True), "1 session cron job(s) scheduled"),
+    (lambda: _tool("ScheduleWakeup", _at(HIT - 30), delaySeconds=3600), "a scheduled wakeup is pending"),
+])
+def test_a_limited_session_moves_despite_its_timers_and_is_told_to_set_them_up_again(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        timer: Callable[[], str], why: str) -> None:
+    """2026-12-01: rt-orchestrator (an hourly cron) and clinic-gateway-rust-rewrite (a /loop wakeup)
+    sat on a used-up slot a until Friday: every timer fires into the limit, and the session cannot
+    delete it. The move goes through, the continue note names what ended; an ordinary sleep still
+    waits for the timers, and the move's exemption does not outlive the move."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    write_transcript(state, said(HIT - 60, "deploy it"), timer(), limit_line(HIT), turn_duration(HIT + 1))
+    assert sleeper.busy_reason(fake.agents[0]) == why                 # a sleep would wait for it
+    cfg = {**sleeper.DEFAULTS, "limit_blocker_notify": "macmini-prd-muc-02/unblocker"}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)] and "restarted" in events()
+    assert "limit-blocked" not in events() and ctx["notes"] == []
+    body = "".join(mailbox_bodies(fake))
+    assert sleeper.CONTINUE_NOTE.format(slot="b") in body
+    assert sleeper.DROPPED_NOTE.format(what=why) in body
+    (moved,) = [r for r in (json.loads(l) for l in sleeper.EVENTS.read_text().splitlines()) if r["event"] == "restarted"]
+    assert moved["dropped"] == why
+    assert sleeper.DROP_TIMERS == {"on": False}
+
+
+def test_a_limited_session_with_a_background_shell_still_waits(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only timers are exempt: a shell may run real work, so the move waits and the notice goes out."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    write_transcript(state, said(HIT - 60, "deploy it"),
+                     _tool("CronCreate", _at(HIT - 1800), cron="13 * * * *", recurring=True),
+                     limit_line(HIT), turn_duration(HIT + 1))
+    fake.helpers = {200: "zsh"}
+    cfg = {**sleeper.DEFAULTS, "limit_blocker_notify": "macmini-prd-muc-02/unblocker"}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [] and "limit-blocked" in events()
+    ((target, body),) = ctx["notes"]
+    assert target == "macmini-prd-muc-02/unblocker" and "shell" in body
+    assert sleeper.DROP_TIMERS == {"on": False}
+
+
 def test_a_delegated_or_failed_move_is_not_a_recovery(fake: FakeHerdr, state: Path, tmp_path: Path,
                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """The session woke on the same full slot (the launcher still says a): the incident stays open,
@@ -13148,7 +13194,7 @@ def test_a_delegated_move_that_comes_back_on_the_old_slot_is_tried_again(
     ctx = move_setup(fake, state, tmp_path, monkeypatch)
     tries: list[float] = []
 
-    def delegated(agent: dict, *a: Any) -> tuple[str, dict]:
+    def delegated(agent: dict, *a: Any, **kw: Any) -> tuple[str, dict]:
         tries.append(ctx["clock"]["t"])
         sleeper.continue_after_account_restart(UUID, "account b")       # what restart_agent does on DELEGATED
         fake.agents[0]["pid_hint"] = 100 + len(tries) + 1               # the stub resumes ... on slot a
@@ -13177,7 +13223,7 @@ def test_a_refused_move_is_tried_again_every_five_minutes_not_every_tick(
     ctx = move_setup(fake, state, tmp_path, monkeypatch)
     tries: list[float] = []
 
-    def refused(agent: dict, *a: Any) -> tuple[str, None]:
+    def refused(agent: dict, *a: Any, **kw: Any) -> tuple[str, None]:
         tries.append(ctx["clock"]["t"])
         return "refused: 1 shell process(es) still run under the agent (background task)", None
     monkeypatch.setattr(sleeper, "restart_agent", refused)
@@ -13207,7 +13253,7 @@ def test_inline_moves_attempt_one_restart_per_tick(fake: FakeHerdr, state: Path,
               for i, u in enumerate((UUID, other))]
     tried: list[str] = []
     monkeypatch.setattr(sleeper, "restart_agent",
-                        lambda agent, *a: (tried.append(agent["pane_id"]), ("restarted", None))[1])
+                        lambda agent, *a, **kw: (tried.append(agent["pane_id"]), ("restarted", None))[1])
     assert sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now) == (True, None)
     assert tried == ["w1:p0"]
     sleeper.tend_inline_moves(agents, sleeper.DEFAULTS, now + 60)
@@ -13272,7 +13318,7 @@ def test_remind_limited_restarts_one_session_per_tick_even_when_the_wake_failed(
               for i, u in enumerate((UUID, other))]
     tried: list[str] = []
 
-    def failed(agent: dict, *a: Any) -> tuple[str, None]:
+    def failed(agent: dict, *a: Any, **kw: Any) -> tuple[str, None]:
         tried.append(agent["pane_id"])
         sleeper.TICK_RESTARTS["n"] += 1          # it slept the session: a restart of this tick
         return "wake failed; left asleep", None

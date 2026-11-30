@@ -1424,14 +1424,21 @@ the last turn of every claude session that is not `working`:
     every sleep. No key is pressed and nothing settles.
   - When no slot has room, `limit-wait`, and `limit_monitor` gets its one line
     per reset window.
-  - Nothing is relaxed: crons, a pending wakeup, background shells, a draft
-    or queued mail refuse the move as they refuse a sleep.
+  - Background shells, a draft or queued mail refuse the move as they refuse
+    a sleep. Since *v0.1.76* session crons and a pending wakeup do not
+    (`DROP_TIMERS`, only for this move): each would fire into the limit until
+    the reset, days away, and the session cannot delete them while limited
+    (2026-12-01: three sessions held on slot a until Friday by an hourly cron
+    or a `/loop` wakeup). They end with the old process; the continue note
+    names what ended (`DROPPED_NOTE`) so the session sets up again what it
+    still needs, and the `restarted` event carries it as `dropped`.
   - The first refused move of an incident (the first try or a later retry)
     sends one notice to `limit_blocker_notify` (both minis:
     `macmini-prd-muc-02/unblocker`; event `limit-blocked`, once per
     incident). It names the session's place, the refusal, the background
     shells by executable name (`2 (zsh: python3.13; zsh: find)`, never argv)
-    and the session's cron count.
+    and the session's cron count. Since v0.1.76 only a shell, a draft or
+    mail can cause it.
   - The incident ends only once the new process's slot is verified (a
     delegated wake is not the end). The continue note drops the session's
     record as the restart starts; an incident still open 5 minutes after it
