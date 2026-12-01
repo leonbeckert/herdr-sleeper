@@ -4946,6 +4946,94 @@ def test_account_command_restarts_idle_and_leaves_busy(fake: FakeHerdr, state: P
     assert row["action"] == "restarted" and fake.signals == [(101, signal.SIGTERM)]
 
 
+def pin(uuid: str, slot: str) -> None:
+    (sleeper.ACCOUNTS_DIR / "pins").mkdir(parents=True, exist_ok=True)
+    (sleeper.ACCOUNTS_DIR / "pins" / uuid).write_text(slot + "\n")
+
+
+def test_a_pinned_session_stays_on_its_slot_and_a_wrong_slot_moves_onto_the_pin(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """owner 2026-12-01, ask 5b0d2400: a standby unblocker per slot, never moved off it."""
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: 999.0)
+    accounts(tmp_path, "b", {101: "a"})
+    assert sleeper.outdated_account(fake.agents[0]) == ("a", "b")
+    pin(UUID, "a")
+    assert sleeper.pinned_slot(UUID) == "a" and sleeper.outdated_account(fake.agents[0]) is None
+    got = sleeper.restart_agent(fake.agents[0], None, 0.0, "account a", "account b", "account", sleeper.DEFAULTS,
+                                1_000_000.0)
+    assert got == ("refused: pinned to slot a", None) and fake.signals == []
+    (sleeper.ACCOUNTS_DIR / "active").write_text("a\n")
+    pin(UUID, "b")                                                       # pinned elsewhere: it follows the pin
+    assert sleeper.outdated_account(fake.agents[0]) == ("a", "b")
+    pin(UUID, "../x")
+    assert sleeper.pinned_slot(UUID) is None and sleeper.pinned_slot("../etc") is None
+
+
+def test_the_account_command_leaves_a_pinned_session(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: 999.0)
+    monkeypatch.setattr(sleeper, "heal_watcher", lambda: None)
+    monkeypatch.setattr(sleeper, "load_config", lambda: ({**sleeper.DEFAULTS, "restart_outdated": True}, "test"))
+    accounts(tmp_path, "b", {101: "a"})
+    pin(UUID, "a")
+    assert sleeper.cmd_account(types.SimpleNamespace(restart=True, json=True)) == 0
+    row = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert row["action"] == "ok (pinned to a)" and row["pin"] == "a" and fake.signals == []
+
+
+def test_a_pinned_session_at_its_limit_waits_on_its_slot(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)                 # on a at its limit, b active with room
+    pin(UUID, "a")
+    cfg = {**sleeper.DEFAULTS, "restart_outdated": True}
+    sleeper.watch_tick({}, cfg)
+    for _ in range(3):
+        ctx["clock"]["t"] += sleeper.LIMIT_RETRY_SECONDS + 1
+        sleeper.watch_tick({}, cfg)
+    assert fake.signals == [] and "restarted" not in events()
+
+
+def test_mail_to_a_standby_name_goes_to_the_member_whose_slot_has_room(
+        fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    other = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    ua, ub = agent("w1:p1", UUID, name="unblocker-a"), agent("w1:p2", other, name="unblocker-b")
+    accounts(tmp_path, "a")
+    usage = {"a": {"seven_day": {"used_percentage": 20, "resets_at": 2e9}, "seen_at": 1e9},
+             "b": {"seven_day": {"used_percentage": 20, "resets_at": 2e9}, "seen_at": 1e9}}
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    assert sleeper.standby_member("unblocker", [ua, ub], {}) is None     # no pins: no standby name
+    with pytest.raises(sleeper.SleeperError):
+        sleeper.resolve_target("unblocker", [ua, ub], {}, standby=True)
+    pin(UUID, "a")
+    pin(other, "b")
+    assert sleeper.resolve_target("unblocker", [ua, ub], {}, standby=True)[1]["pane_id"] == "w1:p1"   # active a
+    usage["a"]["seven_day"]["used_percentage"] = 100                     # a used up: b takes the mail
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    assert sleeper.resolve_target("unblocker", [ua, ub], {}, standby=True)[1]["pane_id"] == "w1:p2"
+    usage["b"]["seven_day"]["used_percentage"] = 100                     # both used up: the active slot's waits
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    assert sleeper.standby_member("unblocker", [ua, ub], {}) == "w1:p1"
+    entry = {"uuid": other, "pane_id": "w1:p2", "name": "unblocker-b", "phase": "asleep", "terminal_id": "t",
+             "cwd": "/tmp", "kind": "claude"}                            # an asleep member answers by session id
+    usage["a"]["seven_day"]["used_percentage"] = 100
+    usage["b"]["seven_day"]["used_percentage"] = 10
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    assert sleeper.standby_member("unblocker", [ua], {"w1:p2": entry}) == other
+    orphan = {**entry, "name": "unblocker-a", "uuid": UUID, "phase": "orphaned", "pane_id": "orphan:w1:p1"}
+    usage["a"]["seven_day"]["used_percentage"] = 10                      # a has room, but its row is an orphan
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    assert sleeper.standby_member("unblocker", [ub], {"orphan:w1:p1": orphan}) == "w1:p2"
+    nameless = {k: v for k, v in ub.items() if k != "name"}             # Herdr dropped b's name
+    usage["a"]["seven_day"]["used_percentage"] = 100
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    monkeypatch.setattr(sleeper, "spawned_records", lambda: {"unblocker-b": {"uuid": other}})
+    assert sleeper.standby_member("unblocker", [ua, nameless], {}) == "w1:p2"
+    exact = agent("w1:p3", "40603f77-21a6-4a16-9f2b-77a87efbc665", name="unblocker")
+    assert sleeper.resolve_target("unblocker", [ua, ub, exact], {}, standby=True)[1]["pane_id"] == "w1:p3"
+    assert sleeper.resolve_target("unblocker-b", [ua, ub], {}, standby=True)[1]["pane_id"] == "w1:p2"
+
+
 # ------------------------------------------------- v0.1.8: why mail waits, and saying so
 
 def held() -> dict | None:

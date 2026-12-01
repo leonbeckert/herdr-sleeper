@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.79"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.80"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -3729,7 +3729,7 @@ def session_state(uuid: str) -> tuple[str, dict, str | None] | None:
 
 
 def resolve_target(target: str, agents: list[dict], journal: dict,
-                   by_tab: bool = False) -> tuple[str, dict, str | None]:
+                   by_tab: bool = False, standby: bool = False) -> tuple[str, dict, str | None]:
     """('live', agent, None) or ('asleep', entry, journal key) for a pane id, agent name, wake
     name, or session id; with by_tab (deliver only) also the label of the one live agent's tab.
     More than one match refuses, naming the candidates."""
@@ -3740,6 +3740,10 @@ def resolve_target(target: str, agents: list[dict], journal: dict,
                            "name the pane id instead")
     if live:
         return "live", live[0], None
+    if standby:  # deliveries only, local and fetched alike (standby_member)
+        member = standby_member(target, agents, journal)
+        if member:
+            return resolve_target(member, agents, journal)
     # A displaced row answers to its session id or journal key only: its pane, and with it the
     # pane's wake name, went to another session, and a delivery by that name belongs to the
     # newcomer (mini2 wake-w3-p3: three days of mail for taxi-lying sat in a displaced row's box).
@@ -3790,6 +3794,44 @@ def resolve_target(target: str, agents: list[dict], journal: dict,
         if by_label:
             return "live", by_label[0], None
     raise SleeperError(f"no live or sleeping agent matches {target!r} (see `herdr-sleeper presence`)")
+
+
+def standby_member(target: str, agents: list[dict], journal: dict) -> str | None:
+    """A name served by one session per slot (owner 2026-12-01, ask 5b0d2400: unblocker-a on slot a,
+    unblocker-b on slot b): when no live agent has the name itself and sessions named `<target>-<slot>`
+    are pinned to that slot (pinned_slot), mail to `<target>` goes to the one whose slot has room, the
+    active slot's first, and with none to the active slot's (it waits there). Returns that member's
+    pane id (live) or session id (asleep), or None when the name has no pinned members."""
+    members: dict[str, str] = {}
+    live = {(a.get("agent_session") or {}).get("value"): a for a in agents if a.get("agent") == "claude"}
+    for uuid, a in live.items():
+        slot = pinned_slot(uuid)
+        if slot and a.get("name") == f"{target}-{slot}":
+            members.setdefault(slot, a["pane_id"])
+    asleep = {e["uuid"]: k for k, e in journal.items()
+              if valid_entry(e) and e.get("phase") != "displaced" and not is_orphan(k, e)}
+    for key, e in journal.items():
+        if key not in asleep.values():
+            continue  # an orphan is never woken: mail for it would wait for good
+        slot = pinned_slot(e["uuid"])
+        if slot and slot not in members and f"{target}-{slot}" in (e.get("name"), wake_name(e)):
+            members[slot] = e["uuid"]
+    # Herdr can drop a live agent's name after a restart; spawned.json still ties it to the session
+    for name, rec in spawned_records().items():
+        uuid = (rec or {}).get("uuid")
+        slot = pinned_slot(uuid)
+        if not slot or slot in members or name != f"{target}-{slot}":
+            continue
+        if uuid in live:
+            members[slot] = live[uuid]["pane_id"]
+        elif uuid in asleep:
+            members[slot] = uuid
+    if not members:
+        return None
+    usage, data, now, active = read_usage(), read_limited(), time.time(), active_account()
+    order = sorted(members, key=lambda s: (s != active, s))
+    room = [s for s in order if slot_room(s, usage, data["hits"], now, data["levels"])]
+    return members[(room or order)[0]]
 
 
 def own_pane_moved() -> tuple[str | None, bool]:
@@ -3947,7 +3989,8 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         return 2
     spooled_from = getattr(args, "spooled_from", None) if getattr(args, "here", False) else None
     try:  # a fetched message reaches the session of that name only, never one in a tab of that label
-        state, hit, _key = resolve_target(args.target, agents, read_json(JOURNAL), by_tab=not spooled_from)
+        state, hit, _key = resolve_target(args.target, agents, read_json(JOURNAL), by_tab=not spooled_from,
+                                          standby=True)
     except SleeperError as exc:
         print(f"deliver: {exc}", file=sys.stderr)
         return 1
@@ -12099,16 +12142,36 @@ def session_account(pid: object) -> str | None:
     return slot if ACCOUNT_SLOT.fullmatch(slot) else None
 
 
+def pinned_slot(uuid: object) -> str | None:
+    """The slot a session is pinned to (`claude-account pin <slot> <session id>`, a file
+    ~/.claude-accounts/pins/<session id>), or None. The launcher starts every resume of a pinned
+    session on that slot, so it survives a sleep; herdr-sleeper moves it onto no other slot, also at
+    its limit (owner 2026-12-01, ask 5b0d2400: a standby unblocker per slot)."""
+    if not valid_session_id(uuid):
+        return None
+    try:
+        slot = (ACCOUNTS_DIR / "pins" / str(uuid)).read_text().strip()
+    except OSError:
+        return None
+    return slot if ACCOUNT_SLOT.fullmatch(slot) else None
+
+
+def target_slot(uuid: object, active: str | None) -> str | None:
+    """The slot a session belongs on: its pin, else the active one."""
+    return pinned_slot(uuid) or active
+
+
 def outdated_account(agent: dict) -> tuple[str, str] | None:
-    """(running slot, active slot) when a claude session runs on another subscription slot."""
+    """(running slot, target slot) when a claude session runs on another subscription slot than
+    the active one, or than its pin."""
     if agent.get("agent") != "claude":
         return None
-    active = active_account()
-    if active is None:
+    target = target_slot((agent.get("agent_session") or {}).get("value"), active_account())
+    if target is None:
         return None
     present, _argv, pid = agent_process(agent["pane_id"], "claude")
     slot = session_account(pid) if present is True else None
-    return (slot, active) if slot and slot != active else None
+    return (slot, target) if slot and slot != target else None
 
 
 def restart_reason(agent: dict) -> tuple[str, str, str] | None:
@@ -12178,6 +12241,9 @@ def restart_agent(agent: dict, since: float | None, window: float, old: str, new
     """Sleep one agent and wake it at once (caller holds the lock). Returns (outcome, the entry to
     confirm outside the lock when the wake went to the pane's stub). drop_timers: a limited
     session's slot move, which its session crons and pending wakeup do not refuse (DROP_TIMERS)."""
+    pin = pinned_slot((agent.get("agent_session") or {}).get("value")) if what == "account" else None
+    if pin and new != f"account {pin}":
+        return f"refused: pinned to slot {pin}", None
     if not drop_timers:
         return _restart_agent(agent, since, window, old, new, what, config, now, None)
     uuid = (agent.get("agent_session") or {}).get("value")
@@ -12635,7 +12701,7 @@ def after_limit(agent: dict, uuid: object, seq: object, config: dict, now: float
     pane = agent["pane_id"]
     present, _argv, pid = agent_process(pane, "claude")
     slot = session_account(pid) if present is True else None
-    active = active_account()
+    active = target_slot(uuid, active_account())  # a pinned session waits on its slot (pinned_slot)
     data = read_limited()
     usage = read_usage()
     if slot and slot != "explicit":
@@ -12720,22 +12786,23 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
                 or now - RESTART_TRIED.get(uuid, -math.inf) < min(RESTART_COOLDOWN_SECONDS, LIMIT_RETRY_SECONDS)
                 or now - float(rec.get("tried") or -math.inf) < LIMIT_RETRY_SECONDS):
             continue
-        if active and slot and slot != active and slot_room(active, usage, data["hits"], now, data["levels"]):
+        target = target_slot(uuid, active)  # a pinned session waits on its slot (pinned_slot)
+        if target and slot and slot != target and slot_room(target, usage, data["hits"], now, data["levels"]):
             if TICK_RESTARTS["n"]:
                 continue  # one restart per tick: this one moves on a later tick
-            if early_reset(active, usage, data["hits"], now, data["levels"]):
-                data["early"][active] = now
+            if early_reset(target, usage, data["hits"], now, data["levels"]):
+                data["early"][target] = now
                 changed = True
             if changed:  # restart_agent reads and writes limited.json itself
                 write_json(LIMITED, data)
                 changed = False
-            outcome, delegated = restart_agent(agent, None, 0.0, f"account {slot}", f"account {active}", "account",
+            outcome, delegated = restart_agent(agent, None, 0.0, f"account {slot}", f"account {target}", "account",
                                                config, now, drop_timers=True)
             if not outcome.startswith(("refused", "wake failed", "restart failed", "woken, but")):
                 return delegated  # restart_agent queued the continue note
             note_move_tried(uuid, now)
             if isinstance(rec.get("inline"), str):  # the incident's one notice, if its first move went through
-                limit_blocked(rec["inline"], agent, outcome, active, config, now)
+                limit_blocked(rec["inline"], agent, outcome, target, config, now)
             data = read_limited()
             continue
         if slot and slot_room(slot, usage, data["hits"], now, data["levels"]):
@@ -13786,7 +13853,7 @@ def after_inline_limit(key: str, agent: dict, config: dict, now: float,
     prune_limited(data, now)
     write_json(LIMITED, data)
     event("limit-inline-act", uuid=uuid, pane=pane, name=agent.get("name"), slot=slot, again=again)
-    active = active_account()
+    active = target_slot(uuid, active_account())  # a pinned session waits on its slot (pinned_slot)
     if (active and slot and slot not in ("explicit", active)
             and slot_room(active, usage, data["hits"], now, data["levels"])):
         if TICK_RESTARTS["n"]:  # one restart per tick: remind_limited moves it on a later one
@@ -15047,18 +15114,22 @@ def cmd_account(args: argparse.Namespace) -> int:
         pane = agent["pane_id"]
         present, _argv, pid = agent_process(pane, "claude")
         slot = session_account(pid) if present is True else None
+        uuid = (agent.get("agent_session") or {}).get("value")
+        pin = pinned_slot(uuid)
+        target = pin or active
         row = {"pane": pane, "name": agent.get("name") or agent.get("terminal_title_stripped"),
-               "slot": slot, "status": agent.get("agent_status"), "action": "ok"}
+               "slot": slot, "status": agent.get("agent_status"), "action": f"ok (pinned to {pin})" if pin else "ok",
+               "pin": pin}
         if slot is None or slot == "explicit":
             row["action"] = "unknown slot: left alone"
-        elif slot != active and not args.restart:
-            row["action"] = "on the other slot"
-        elif slot != active:
+        elif slot != target and not args.restart:
+            row["action"] = f"pinned to slot {pin}" if pin else "on the other slot"
+        elif slot != target:
             delegated = None
-            limited = (agent.get("agent_session") or {}).get("value") in read_limited()["sessions"]
+            limited = uuid in read_limited()["sessions"]
             with locked():
                 try:  # a session at its limit moves despite its timers, as the watcher moves it (drop_timers)
-                    outcome, delegated = restart_agent(agent, None, 0.0, f"account {slot}", f"account {active}",
+                    outcome, delegated = restart_agent(agent, None, 0.0, f"account {slot}", f"account {target}",
                                                        "account", config, time.time(), drop_timers=limited)
                 except SleeperError as exc:
                     outcome = f"refused: {exc}"
