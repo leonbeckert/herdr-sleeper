@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.80"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.81"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -12232,7 +12232,13 @@ def restart_onto_new_build(agents: list[dict], clocks: dict[str, dict], skip: se
         if config["dry_run"]:
             note_skip(pane, f"would restart onto {new} (runs {old}; dry run)")
             return None
-        return restart_agent(agent, since, need, old, new, what, config, now)[1]
+        outcome, delegated = restart_agent(agent, since, need, old, new, what, config, now)
+        if outcome.startswith("refused"):
+            # nothing happened (sleep_agent refused before acting): try the next one. Returning here let
+            # the longest-idle session, refused every tick for its pending wakeup, hold every other
+            # restart (mini2 2026-12-01: clinic-gateway-rust-rewrite held unblocker-b's move onto its pin).
+            continue
+        return delegated
     return None
 
 

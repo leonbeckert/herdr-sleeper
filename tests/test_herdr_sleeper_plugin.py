@@ -4969,6 +4969,27 @@ def test_a_pinned_session_stays_on_its_slot_and_a_wrong_slot_moves_onto_the_pin(
     assert sleeper.pinned_slot(UUID) is None and sleeper.pinned_slot("../etc") is None
 
 
+def test_a_refused_restart_does_not_hold_the_next_outdated_session(fake: FakeHerdr, state: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """mini2 2026-12-01: the longest-idle outdated session, refused every tick for a pending wakeup,
+    held every other restart (unblocker-b never moved onto its pin)."""
+    other = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    agents = [agent("w1:p1", UUID), agent("w1:p2", other, name="b")]
+    clocks = {"w1:p1": {"since": 0.0}, "w1:p2": {"since": 10.0}}
+    monkeypatch.setattr(sleeper, "assess", lambda *a, **kw: (True, None, None))
+    monkeypatch.setattr(sleeper, "restart_reason", lambda a: ("account a", "account b", "account"))
+    tried: list[str] = []
+
+    def restart(a: dict, *rest: Any, **kw: Any) -> tuple[str, dict | None]:
+        tried.append(a["pane_id"])
+        return ("refused: a scheduled wakeup is pending", None) if a["pane_id"] == "w1:p1" else ("restarted", {"x": 1})
+    monkeypatch.setattr(sleeper, "restart_agent", restart)
+    monkeypatch.setattr(sleeper, "RESTART_TRIED", {})
+    got = sleeper.restart_onto_new_build(agents, clocks, set(), {}, {**sleeper.DEFAULTS, "restart_outdated": True},
+                                         100_000.0)
+    assert tried == ["w1:p1", "w1:p2"] and got == {"x": 1}
+
+
 def test_the_account_command_leaves_a_pinned_session(fake: FakeHerdr, state: Path, tmp_path: Path,
                                                      monkeypatch: pytest.MonkeyPatch,
                                                      capsys: pytest.CaptureFixture[str]) -> None:
