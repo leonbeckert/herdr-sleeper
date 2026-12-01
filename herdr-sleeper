@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.77"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.78"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -1542,6 +1542,21 @@ IDLE_BOOKKEEPING = frozenset({
 IDLE_SYSTEM = frozenset({"away_summary"})   # the recap written for an owner coming back to an idle session
 
 
+def compaction_record(rec: dict) -> bool:
+    """A record an idle compaction writes after its `compact_boundary` ("Compacted while idle, before the
+    prompt cache expired"): the summary (a `user` record marked isCompactSummary), the context it attaches
+    again (files, skill and tool listings, the SessionStart:compact hook's output) and the notice. No model
+    call follows, so the turn stays over (rt-hsm, mini1 2026-12-01: four messages held two hours behind a
+    workflow, rt-orchestrator msg 4f483b55). A queued prompt's attachment is a turn, never this."""
+    kind = rec.get("type")
+    if kind == "user":
+        return rec.get("isCompactSummary") is True
+    if kind == "attachment":
+        att = rec.get("attachment")
+        return isinstance(att, dict) and att.get("type") not in (None, "queued_command")
+    return kind == "system" and rec.get("subtype") == "informational"
+
+
 def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
     """turn_closed over one tail: True/False, or None when the tail is cut before the ended turn's
     own start, so a prompt queued in it can't be ruled out."""
@@ -1550,6 +1565,7 @@ def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
     # events are enqueued and removed (`absorbed_mid_turn`) without a main-chain turn (rt-wp4-prep, mini1
     # 2026-12-01: 36 such pairs after turn_duration). One still in the queue runs next.
     closed = 0
+    compacted = False   # records seen so far that only an idle compaction writes, still owing its boundary
     for idx in range(len(lines) - 1, -1, -1):
         rec = _json_record(lines[idx])
         if rec is None:
@@ -1560,8 +1576,16 @@ def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
             continue
         kind = rec.get("type")
         if kind == "system" and rec.get("subtype") == "turn_duration":
+            if compacted:
+                return False   # compaction records without their boundary: not a shape we know
             end = idx
             break
+        if compaction_record(rec):
+            compacted = True
+            continue
+        if kind == "system" and rec.get("subtype") == "compact_boundary":
+            compacted = False
+            continue
         if kind == "queue-operation":   # a dequeue after the end starts a turn: not idle
             op = rec.get("operation")
             if op == "remove":

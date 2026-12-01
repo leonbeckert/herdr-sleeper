@@ -6210,6 +6210,10 @@ def test_turn_over_needs_a_session_id_its_transcript_and_no_open_turn(state: Pat
 QUEUED = rec("queue-operation", operation="enqueue")
 TOOK = rec("queue-operation", operation="dequeue")
 GONE = rec("queue-operation", operation="remove", reason="absorbed_mid_turn")   # a workflow task event taken out
+COMPACTED = [rec("system", subtype="compact_boundary", compactMetadata={"trigger": "auto"}),
+             rec("user", isCompactSummary=True, isVisibleInTranscriptOnly=True, message={"role": "user", "content": "s"}),
+             rec("attachment", attachment={"type": "file"}), rec("attachment", attachment={"type": "skill_listing"}),
+             rec("attachment", attachment={"type": "hook_success"}), rec("system", subtype="informational")]
 
 
 @pytest.mark.parametrize(("body", "closed"), [
@@ -6228,6 +6232,12 @@ GONE = rec("queue-operation", operation="remove", reason="absorbed_mid_turn")   
     ([*ENDED, QUEUED, TOOK], False),               # taken after the end: a new turn starts
     ([QUEUED, *ENDED, GONE], True),                # queued in the turn, removed after its end
     ([*ENDED, GONE], True),                        # an older item removed: nothing waits
+    # an idle compaction after the end (rt-hsm, mini1 2026-12-01)
+    ([*ENDED, QUEUED, GONE, *COMPACTED, rec("permission-mode"), QUEUED, GONE], True),
+    ([*ENDED, *COMPACTED[1:]], False),                                  # its records without the boundary
+    ([*ENDED, *COMPACTED, rec("api-request", querySource="repl_main_thread")], False),   # a turn after it
+    ([*ENDED, *COMPACTED, rec("attachment", attachment={"type": "queued_command"})], False),
+    ([*ENDED, COMPACTED[0], rec("user", message={"role": "user", "content": "go"})], False),  # a prompt, no summary
 ])
 def test_turn_closed_reads_the_end_of_the_main_chain(state: Path, body: list[str], closed: bool) -> None:
     (state / "projects" / "proj").mkdir(parents=True, exist_ok=True)
