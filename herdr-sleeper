@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.76"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.77"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -1546,6 +1546,10 @@ def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
     """turn_closed over one tail: True/False, or None when the tail is cut before the ended turn's
     own start, so a prompt queued in it can't be ruled out."""
     end = None
+    # Queue items after the end count as idle when each was taken out again: a running workflow's task
+    # events are enqueued and removed (`absorbed_mid_turn`) without a main-chain turn (rt-wp4-prep, mini1
+    # 2026-12-01: 36 such pairs after turn_duration). One still in the queue runs next.
+    closed = 0
     for idx in range(len(lines) - 1, -1, -1):
         rec = _json_record(lines[idx])
         if rec is None:
@@ -1558,14 +1562,23 @@ def _turn_closed_in(lines: list[bytes], truncated: bool) -> bool | None:
         if kind == "system" and rec.get("subtype") == "turn_duration":
             end = idx
             break
+        if kind == "queue-operation":   # a dequeue after the end starts a turn: not idle
+            op = rec.get("operation")
+            if op == "remove":
+                closed += 1
+            elif op == "enqueue" and closed:
+                closed -= 1
+            else:
+                return False
+            continue
         if kind in IDLE_BOOKKEEPING or (kind == "system" and rec.get("subtype") in IDLE_SYSTEM):
             continue
         return False
     if end is None:
         return None if truncated else False
     # A prompt queued during the turn that just ended and never taken runs next (last_turn_end does the
-    # same balance): back to the turn before it, every enqueue needs its dequeue or remove.
-    closed = 0
+    # same balance): back to the turn before it, every enqueue needs its dequeue or remove (one taken out
+    # after the end included).
     for idx in range(end - 1, -1, -1):
         rec = _json_record(lines[idx])
         if rec is None:
@@ -1644,8 +1657,11 @@ def mail_ready_status(agent: dict, screen: str | None = None, read_screen: bool 
             and turn_over((agent.get("agent_session") or {}).get("value")))
 
 
-BG_ITEM = re.compile(r"^(\d+) (monitor|shell)s?$")
-SUBAGENT_LINE = re.compile(r"^\S \S+ {2,}.* · ↓ [\d.]+[kM]? tokens$")
+# "2 background tasks" is how Claude Code 2.1.3xx counts a running workflow's tasks, and a workflow row may
+# carry more after its tokens ("· ⚠ Large workflow · /workflows to stop"): rt-wp4-prep, mini1 2026-12-01,
+# four messages held 95 min behind a workflow while its turn had ended (rt-orchestrator msg 5876675f).
+BG_ITEM = re.compile(r"^(\d+) (monitor|shell|background task)s?$")
+SUBAGENT_LINE = re.compile(r"^\S \S+ {2,}.* · ↓ [\d.]+[kKmM]? tokens( · .*)?$")   # "3.7m tokens" too
 
 
 def background_work(screen: str | None) -> str | None:

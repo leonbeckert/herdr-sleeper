@@ -816,6 +816,8 @@ def test_sleep_ignores_the_dim_prompt_suggestion(fake: FakeHerdr) -> None:
     ("  ⏵⏵ bypass permissions on · 1 shell", "1 shell"),
     ("  ⏵⏵ bypass permissions on · 2 monitors, 1 shell", "2 monitors, 1 shell"),
     ("  ◯ general-purpose  Reading files  18s · ↓ 140.1k tokens", "subagent"),
+    ("  ⏵⏵ bypass permissions on · 2 background tasks · ↓ to manage", "2 background tasks"),   # rt-wp4-prep 2026-12-01
+    ("  ◯ wp4-continue  ▰▰▰▰▱▱  15/17 · 3h10m · ↓ 3.7m tokens · ⚠ Large workflow · /workflows to stop", "subagent"),
 ])
 def test_sleep_waits_for_background_work(fake: FakeHerdr, footer: str, needle: str) -> None:
     fake.screen = "⏺ started\n❯ \n" + "─" * 40 + "\n" + footer + "\n"
@@ -6207,6 +6209,7 @@ def test_turn_over_needs_a_session_id_its_transcript_and_no_open_turn(state: Pat
 
 QUEUED = rec("queue-operation", operation="enqueue")
 TOOK = rec("queue-operation", operation="dequeue")
+GONE = rec("queue-operation", operation="remove", reason="absorbed_mid_turn")   # a workflow task event taken out
 
 
 @pytest.mark.parametrize(("body", "closed"), [
@@ -6219,6 +6222,12 @@ TOOK = rec("queue-operation", operation="dequeue")
     ([rec("system", subtype="turn_duration"), QUEUED, TOOK, QUEUED, *ENDED], False),
     ([QUEUED, rec("system", subtype="turn_duration"), *ENDED], True),  # an older turn's queue is that turn's business
     ([rec("system", subtype="turn_duration"), '{"type": "queue-operation", "oper\n', *ENDED], False),  # Codex 01a22cee r3
+    # a workflow's task events after the end, each removed again (rt-wp4-prep, mini1 2026-12-01)
+    ([*ENDED, QUEUED, GONE, QUEUED, QUEUED, GONE, GONE, rec("cost-state")], True),
+    ([*ENDED, QUEUED, GONE, QUEUED], False),       # the last one still waits
+    ([*ENDED, QUEUED, TOOK], False),               # taken after the end: a new turn starts
+    ([QUEUED, *ENDED, GONE], True),                # queued in the turn, removed after its end
+    ([*ENDED, GONE], True),                        # an older item removed: nothing waits
 ])
 def test_turn_closed_reads_the_end_of_the_main_chain(state: Path, body: list[str], closed: bool) -> None:
     (state / "projects" / "proj").mkdir(parents=True, exist_ok=True)
