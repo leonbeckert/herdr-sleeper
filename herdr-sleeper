@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.78"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.79"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -12712,7 +12712,12 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
         if isinstance(rec.get("owed"), dict):
             continue  # moved or reset already; only its note is owed (pay_owed_limit_notes)
         slot = rec.get("slot")
-        if (now - float(rec.get("at") or 0) < 60 or now - RESTART_TRIED.get(uuid, -math.inf) < RESTART_COOLDOWN_SECONDS
+        # A limited session can't work, so the restart cooldown that keeps idle sessions from looping
+        # (6 h) holds it only for LIMIT_RETRY_SECONDS: rt-wp1b-krl and rt-wp7-code (mini2, 2026-12-01)
+        # had been restarted onto slot b by a slot switch at 12:14, hit b's limit at 12:44 and would
+        # have waited until 18:14.
+        if (now - float(rec.get("at") or 0) < 60
+                or now - RESTART_TRIED.get(uuid, -math.inf) < min(RESTART_COOLDOWN_SECONDS, LIMIT_RETRY_SECONDS)
                 or now - float(rec.get("tried") or -math.inf) < LIMIT_RETRY_SECONDS):
             continue
         if active and slot and slot != active and slot_room(active, usage, data["hits"], now, data["levels"]):
@@ -15050,10 +15055,11 @@ def cmd_account(args: argparse.Namespace) -> int:
             row["action"] = "on the other slot"
         elif slot != active:
             delegated = None
+            limited = (agent.get("agent_session") or {}).get("value") in read_limited()["sessions"]
             with locked():
-                try:
+                try:  # a session at its limit moves despite its timers, as the watcher moves it (drop_timers)
                     outcome, delegated = restart_agent(agent, None, 0.0, f"account {slot}", f"account {active}",
-                                                       "account", config, time.time())
+                                                       "account", config, time.time(), drop_timers=limited)
                 except SleeperError as exc:
                     outcome = f"refused: {exc}"
             if delegated is not None:

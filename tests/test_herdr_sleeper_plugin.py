@@ -13310,6 +13310,22 @@ def test_a_retry_through_remind_limited_takes_the_ticks_restart(fake: FakeHerdr,
     assert outdated == [1]
 
 
+def test_a_limited_session_moves_although_a_slot_switch_restarted_it_recently(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """mini2 2026-12-01: a slot switch restarted rt-wp1b-krl at 12:14, it hit the limit at 12:44, and
+    the 6 h restart cooldown would have held it until 18:14; it waits LIMIT_RETRY_SECONDS only."""
+    ctx = move_setup(fake, state, tmp_path, monkeypatch)
+    fake.helpers = {200: "zsh"}                                          # refused at first: a background shell
+    cfg = {**sleeper.DEFAULTS, "restart_outdated": True}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == []
+    sleeper.RESTART_TRIED[UUID] = ctx["clock"]["t"]   # the slot switch restarted it just now
+    ctx["clock"]["t"] += sleeper.LIMIT_RETRY_SECONDS + 1
+    fake.helpers = {}
+    sleeper.watch_tick({}, cfg)
+    assert fake.signals == [(101, signal.SIGTERM)]
+
+
 @pytest.mark.parametrize("outcome,counted", [("restarted", 1), ("restart failed: no shell", 1),
                                              ("refused: composer draft", 0)])
 def test_an_in_place_restart_counts_for_the_tick(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
