@@ -9737,8 +9737,44 @@ def test_a_turn_row_counts_the_asks_opened_in_it(
     turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "stop_hook_active": False,
                                        "last_assistant_message": "Opened q1. Should I also push it?"})
     (row,) = _turn_rows()
-    assert row["v"] == 4 and row["waits"] == "question" and row["waits_rule"] == "question:should i"
+    assert row["v"] == sleeper.TURN_SCHEMA and row["waits"] == "question" and row["waits_rule"] == "question:should i"
     assert (row["open_asks"], row["covering_asks"], row["asks_opened"]) == (2, 1, 2)
+
+
+def test_a_sent_back_turn_counts_the_asks_opened_since_the_previous_stop(
+        fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """layout msg 225c631f (B-484): asks_opened is null on every continuation, so whether a block led to
+    an ask could not be read. asks_since_stop counts from the session's previous Stop, on every row."""
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "UserPromptSubmit", "session_id": UUID, "prompt": "go"})
+    sleeper.write_json(sleeper.ASKS, {"old": {"state": "open", "uuid": UUID, "panel": "p1",
+                                              "created_ts": time.time() - 86400}})
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "stop_hook_active": False,
+                                       "last_assistant_message": "Should I push it?"})
+    time.sleep(0.01)
+    asks = sleeper.read_json(sleeper.ASKS)
+    asks["new"] = {"state": "open", "uuid": UUID, "panel": "p1", "created_ts": time.time()}  # filed after the block
+    sleeper.write_json(sleeper.ASKS, asks)
+    turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "stop_hook_active": True,
+                                       "last_assistant_message": "Asked new."})
+    first, cont = _turn_rows()
+    assert first["asks_since_stop"] is None                             # no previous Stop on record yet
+    assert cont["stop_hook_active"] and cont["asks_opened"] is None and cont["asks_since_stop"] == 1
+    old_row = {**cont, "v": 4}
+    del old_row["asks_since_stop"]                                      # a v4 continuation never measured it
+    with sleeper.TURN_ENDS.open("a") as fh:
+        fh.write(json.dumps(old_row) + "\n")
+    assert sleeper.cmd_turn_ends(types.SimpleNamespace(hours=1.0, json=True)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["continuations"] == {"turns": 1, "with_new_ask": 1, "unknown": 0}
+
+
+def test_an_ask_filed_while_a_stop_runs_counts_on_one_row_only(state: Path) -> None:
+    """codex-review 01a2400f: the window had no upper end, so one ask counted on two rows."""
+    sleeper.write_json(sleeper.ASKS, {"q": {"state": "open", "uuid": UUID, "panel": "p1", "created_ts": 1_000.5}})
+    assert sleeper.asks_opened_since(UUID, None, None, None, 900.0, 1_000.0) == 0   # after this Stop's mark
+    assert sleeper.asks_opened_since(UUID, None, None, None, 1_000.0, 1_100.0) == 1  # the next Stop's row
+    assert sleeper.asks_opened_since(UUID, None, None, None, None, 1_100.0) is None
 
 
 def test_a_turn_without_a_prompt_has_no_asks_opened_count(

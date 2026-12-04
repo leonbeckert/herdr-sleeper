@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.81"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.82"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -10974,7 +10974,7 @@ def live_claude_named(to: str) -> bool:
 # memory and only the class is kept. A turn whose reply seems to wait on the owner while no ask covers
 # it (opened this turn or named in the reply) is sent back once (ask_gate) to file an ask, whoever
 # started it: the owner reads the panes, not the chats (2026-11-17).
-TURN_SCHEMA = 4                 # row layout and classifier version; bump when either changes (4: waits_rule, asks_opened)
+TURN_SCHEMA = 5                 # row layout and classifier version; bump when either changes (4: waits_rule, asks_opened; 5: asks_since_stop)
 TURN_MAX_BYTES = 2_000_000      # turn-ends.jsonl rotates to .1 past this (summaries report the retained range)
 TURN_HERDR_TIMEOUT = 2.0        # the one Herdr call a Stop makes (the hook's own timeout is 5 s)
 # A sentence or list item starts here: an imperative, not "I'll run it in a new shell". No nested
@@ -11027,6 +11027,11 @@ TURN_LOCK_SECONDS = 1.0      # how long a turn hook tries for its session's lock
 
 def turn_marker(session: str) -> Path | None:
     return STATE_DIR / "turns" / f"{session}.json" if SESSION_ID_RE.fullmatch(session) else None
+
+
+def stop_marker(session: str) -> Path | None:
+    """When this session's last Stop ran (kept across turns): the start of the window asks_since_stop counts."""
+    return STATE_DIR / "turns" / f"{session}.stop.json" if SESSION_ID_RE.fullmatch(session) else None
 
 
 def chain_marker(session: str) -> Path | None:
@@ -11188,6 +11193,21 @@ def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, termin
     return len(mine), len(covering), opened
 
 
+def asks_opened_since(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
+                      since: float | None, until: float) -> int | None:
+    """Asks this session opened in [since, until), in any state (metadata only), or None when `since`
+    is unknown or the ask file can't be read. `until` is this Stop's own mark, which the next Stop counts
+    from: an ask filed while this Stop runs counts once, on the next row (codex-review 01a2400f)."""
+    if since is None:
+        return None
+    try:
+        asks = read_json(ASKS)
+    except (SleeperError, OSError):
+        return None
+    return sum(1 for v in asks.values() if isinstance(v, dict) and ask_is_mine(v, uuid, name, pane, terminal)
+               and since <= (_created_epoch(v) or 0) < until)
+
+
 def append_turn_row(row: dict) -> bool:
     """Append without waiting: a held lock drops the row (a hook must never stall a turn)."""
     with flocked(TURN_ENDS.with_name(TURN_ENDS.name + ".lock"), wait=False) as held:
@@ -11279,29 +11299,36 @@ def record_prompt(payload: dict) -> None:
                 os.unlink(old.path)
 
 
-def take_turn(uuid: str | None) -> tuple[str, str, float | None]:
-    """Stop: (origin, chain, start) of the turn that ends, its marker consumed under the turn lock. An
-    owner chain the turn only carried on is checked for its age again now (it may have run out during
-    the turn). The lock staying taken gives ("unknown", "unknown", None): the gate then blocks nothing."""
+def take_turn(uuid: str | None, now: float | None = None) -> tuple[str, str, float | None, float | None]:
+    """Stop: (origin, chain, start, the session's previous Stop) of the turn that ends, its marker consumed
+    and this Stop recorded under the turn lock. An owner chain the turn only carried on is checked for its
+    age again now (it may have run out during the turn). The lock staying taken gives ("unknown",
+    "unknown", None, None): the gate then blocks nothing."""
     marker = turn_marker(uuid or "")
     if marker is None or uuid is None:
-        return "no-prompt", "no-prompt", None
-    origin, chain, chain_ts, started = "no-prompt", None, None, None
+        return "no-prompt", "no-prompt", None, None
+    origin, chain, chain_ts, started, prev_stop = "no-prompt", None, None, None, None
     marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stop = stop_marker(uuid)
     with turn_lock(uuid) as held:
         if not held:
-            return "unknown", "unknown", None
+            return "unknown", "unknown", None, None
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError):
             rec = json.loads(marker.read_text())
             origin, started = str(rec["origin"]), float(rec["ts"])
             chain, chain_ts = str(rec.get("chain") or origin), rec.get("chain_ts")
         with contextlib.suppress(OSError):
             marker.unlink()
+        if stop is not None:
+            with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, KeyError):
+                prev_stop = float(json.loads(stop.read_text())["ts"])
+            with contextlib.suppress(OSError):
+                write_private_json(stop, {"ts": time.time() if now is None else now})
         if chain is None:   # no prompt since the last Stop: the turn carries on the session's chain
             chain, chain_ts = read_chain(uuid) or (origin, None)
     if chain == "owner" and origin != "owner" and not owner_chain_live(chain_ts):
         chain = origin
-    return origin, chain, started
+    return origin, chain, started, prev_stop
 
 
 ASK_GATE_REASON = (
@@ -11351,7 +11378,8 @@ def record_turn_end(payload: dict) -> str | None:
     waits "unknown": the payload carried no reply text. Returns the Stop hook's stdout when the gate
     blocks the turn end, else None."""
     uuid = str(payload.get("session_id") or "") or None
-    origin, chain, started = take_turn(uuid)
+    stop_ts = time.time()   # this Stop's mark: the next one counts from here, this one up to here (no overlap)
+    origin, chain, started, prev_stop = take_turn(uuid, stop_ts)
     reply = payload.get("last_assistant_message")
     pane, name, terminal = turn_identity()
     active = payload.get("stop_hook_active") is not False   # only a plain false may block: never twice in a row
@@ -11362,6 +11390,10 @@ def record_turn_end(payload: dict) -> str | None:
     row["waits"], row["waits_rule"] = waits_rule(reply) if isinstance(reply, str) else ("unknown", None)
     row["open_asks"], row["covering_asks"], row["asks_opened"] = open_asks_quiet(
         uuid, name, pane, terminal, started, reply if isinstance(reply, str) else "")
+    # Every turn end, a sent-back one (stop_hook_active) included: the asks this session opened since its
+    # previous Stop, so a readout can see whether the gate's block led to an ask (layout msg 225c631f,
+    # B-484). None when no previous Stop is recorded (the first one since v0.1.82) or the file can't be read.
+    row["asks_since_stop"] = asks_opened_since(uuid, name, pane, terminal, prev_stop, stop_ts)
     row["gate"] = ask_gate(row, active)
     with contextlib.suppress(OSError):   # a row lost to the disk is a row lost to a held lock: the gate stands
         append_turn_row(row)
@@ -11444,7 +11476,13 @@ def cmd_turn_ends(args: argparse.Namespace) -> int:
         # Rows from v4 on (waits_rule, asks_opened): which classifier rule decided each wait and, of the
         # ones the gate sent back, how many got an ask in that turn (layout msg dd3ef628).
         "by_rule": _rule_counts(waits), "blocked_by_rule": _rule_counts([r for r in rows if r.get("gate") == "blocked"]),
-        "waits_with_new_ask": sum(1 for r in waits if (r.get("asks_opened") or 0) > 0)}
+        "waits_with_new_ask": sum(1 for r in waits if (r.get("asks_opened") or 0) > 0),
+        # Rows from v5 on (asks_since_stop): the turns a block sent back, and how many of them opened an ask
+        # (layout msg 225c631f); v5 rows only (older ones never measured it), "unknown" without a previous Stop.
+        "continuations": {
+            "turns": len(conts := [r for r in rows if r.get("stop_hook_active") and (r.get("v") or 0) >= 5]),
+            "with_new_ask": sum(1 for r in conts if (r.get("asks_since_stop") or 0) > 0),
+            "unknown": sum(1 for r in conts if r.get("asks_since_stop") is None)}}
     if args.json:
         print(json.dumps(summary))
         return 0
