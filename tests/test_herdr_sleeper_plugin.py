@@ -9953,6 +9953,12 @@ STATUS_HEAD = ("Step 0.3 is through: the gateway answers on :8443 and the canary
     "Not yet, still waiting on you for the login.",
     "The play isn't done, but I'm waiting on you for the key.",
     "Please type \"clinic-gateway\" at the prompt.",
+    # a time word that doesn't defer the owner's step (codex-review 01a24023)
+    "Still waiting on you to log in once more.",
+    "Still waiting on you for approval at once.",
+    "Still waiting on you for approval, then I can deploy later.",
+    "Tomorrow is the deadline, still waiting on you for approval today.",
+    "At the end of testing we found a blocker, still waiting on you for approval now.",
 ])
 def test_the_ask_gate_reads_requests_to_the_owner(reply: str) -> None:
     assert sleeper.waits_on_owner(reply) in ("todo", "question")
@@ -9991,9 +9997,35 @@ def test_the_two_misses_are_todos() -> None:
     "no one is waiting on you",
     "I am not, in fact, waiting on you.",
     "> [!NOTE]\n> Please sign in to Sentry once more.\n\nThe callout is from the runbook; I signed in myself.",
+    # owner items that come due later (layout msg 5d9fc4f6: rt-orchestrator's "waiting on you at the end")
+    "WP-4 merged.\n\nWaiting on you at the end: the production promote.",
+    "Still waiting on you later, once WP-4 is merged, for the promote.",
+    "At the end, still waiting on you for the promote.",
+    "Later, I'm waiting on you for the promote.",
 ])
 def test_the_ask_gate_leaves_reports_alone(reply: str) -> None:
     assert sleeper.waits_on_owner(reply) == "none"
+
+
+def test_a_reply_naming_any_sessions_ask_id_is_covered(state: Path) -> None:
+    """layout msg 5d9fc4f6 (B-484): taxi-orch's "Still waiting on you:" lists named every item by ask id,
+    several of them other sessions' asks, and the gate blocked them."""
+    asks = {"0180ab5a": {"state": "open", "uuid": "someone-else", "panel": "p9"},
+            "02cab8bb": {"state": "answered", "uuid": "someone-else", "panel": "p9"}}
+    reply = "Still waiting on you:\n\n- **0180ab5a** vault fill\n- 02cab8bb promote\n- commit 1234abcd is pushed"
+    assert sleeper.named_ask_ids(reply, asks) == {"0180ab5a"}           # open, in bold; a commit or a closed one no
+    assert sleeper.named_ask_ids("Waiting on you: ask 9f9f9f9f (fleet-night, mini1).", asks) == {"9f9f9f9f"}
+    assert sleeper.named_ask_ids("Asks: `75412161`, `0d488afb`", {}) == {"75412161", "0d488afb"}
+    assert sleeper.named_ask_ids("pin " + "0180ab5a" * 5, asks) == set()   # inside a full sha
+    assert sleeper.named_ask_ids("asks 11111111, **22222222** and `33333333`; commit 44444444", {}) == \
+        {"11111111", "22222222", "33333333"}
+    assert sleeper.named_ask_ids("run x-ab8218b6.sh, see ask e5f6a7b8.", {}) == {"e5f6a7b8"}   # not the file's hash
+    closed = {"02cab8bb": {"state": "answered"}, "03cab8bb": {"state": "withdrawn"}}
+    assert sleeper.named_ask_ids("Ask 02cab8bb is answered, ask 03cab8bb withdrawn. Still waiting on you.", closed) \
+        == set()
+    sleeper.write_json(sleeper.ASKS, asks)
+    assert sleeper.open_asks_quiet(UUID, "a", "w1:p1", "term-1", 1.0, reply) == (0, 1, 0)
+    assert sleeper.open_asks_quiet(UUID, "a", "w1:p1", "term-1", 1.0, "Still waiting on you: the promote.") == (0, 0, 0)
 
 
 def _gate_config(state: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
@@ -10097,7 +10129,7 @@ def test_an_ask_covers_the_reply_from_the_turn_start_on_and_by_its_created_ts(
     assert _turn_rows()[-1]["covering_asks"] == (1 if covers else 0)
 
 
-def test_a_turn_without_a_prompt_is_covered_by_an_ask_it_just_opened_and_another_sessions_id_never_covers(
+def test_a_turn_without_a_prompt_is_covered_by_an_ask_it_just_opened_or_any_open_ask_it_names(
         fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
     now = time.time()
@@ -10108,9 +10140,13 @@ def test_a_turn_without_a_prompt_is_covered_by_an_ask_it_just_opened_and_another
     sleeper.write_json(sleeper.ASKS, {
         "a1b2c3d4": {"state": "open", "uuid": UUID, "panel": "p1", "created_ts": now - 7200},
         "e5f6a7b8": {"state": "open", "uuid": OTHER_UUID, "panel": "p9", "created_ts": now}})
-    out, _ = turn_hook_io(monkeypatch, capsys, {**stop, "last_assistant_message": MISS_WORMS + " See ask e5f6a7b8."})
-    assert json.loads(out)["decision"] == "block"
-    assert _turn_rows()[-1]["open_asks"] == 1 and _turn_rows()[-1]["covering_asks"] == 0
+    # Another session's open ask named by id covers it since v0.1.83 (layout msg 5d9fc4f6: 7 of 13 false
+    # blocks were orchestrators listing other sessions' asks); an older own ask not named still doesn't.
+    assert turn_hook_io(monkeypatch, capsys, {**stop, "last_assistant_message": MISS_WORMS + " See ask e5f6a7b8."}) \
+        == ("", "")
+    assert _turn_rows()[-1]["open_asks"] == 1 and _turn_rows()[-1]["covering_asks"] == 1
+    out, _ = turn_hook_io(monkeypatch, capsys, {**stop, "last_assistant_message": MISS_WORMS})
+    assert json.loads(out)["decision"] == "block" and _turn_rows()[-1]["covering_asks"] == 0
 
 
 def test_the_ask_gate_dry_run_only_logs(fake: FakeHerdr, state: Path, monkeypatch: pytest.MonkeyPatch,

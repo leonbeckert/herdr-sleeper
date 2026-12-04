@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.82"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.83"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -11006,6 +11006,17 @@ WAITING_FOR_YOU_RE = re.compile(
     r"(?i)\b(?:still )?waiting (?:on|for) you(?:r (?:ok|go|answer|decision|word|input|approval|reply|login|"
     r"sign-?in))?\b")
 NEGATION_RE = re.compile(r"(?i)n't\b|\b(?:not|no|nothing|nobody|none|never|neither|nor)\b")
+# An owner item that comes due later is no wait now (layout msg 5d9fc4f6, B-484: 3 of 13 false blocks were
+# rt-orchestrator's "waiting on you at the end"). Only right at the phrase: "waiting on you at the end" or
+# "At the end, waiting on you", never a "later" elsewhere in the sentence ("... then I deploy later", "once
+# more"; codex-review 01a24023).
+LATER_WORDS = r"(?:at the (?:very )?end|later|afterwards|tomorrow|next (?:week|round|time))\b"
+LATER_AFTER_RE = re.compile(r"(?i)^[\s,]*(?:only\s+)?" + LATER_WORDS)
+LATER_BEFORE_RE = re.compile(r"(?i)^[\s*_]*" + LATER_WORDS + r"[\s,]*(?:(?:i'?m|i am|we'?re|we are|still)\s*)*$")
+ASK_ID_TOKEN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}(?![0-9a-f])")
+# "ask 75412161", "asks `0180ab5a`, **0d488afb** and 75412161", "ask ids: …": the ids right after the word only
+ASK_NAMED_RE = re.compile(r"(?i)\basks?(?:[- ]?ids?)?\b[\s:`*_(#]*((?:[0-9a-f]{8}(?![0-9a-f])[`*_)]*"
+                          r"(?:\s*(?:,|/|&|\band\b|\bund\b|\bor\b)\s*[`*_(#]*)?)+)")
 SENTENCE_END_RE = re.compile(r"[.!?;:\n]")
 BUT_CLAUSE_RE = re.compile(r"(?i),\s*(?:but|however|yet|aber|doch|jedoch)\b")
 NEGATION_OPENER_RE = re.compile(
@@ -11089,7 +11100,8 @@ def _waits_for_reader(text: str) -> bool:
         sentence = SENTENCE_END_RE.split(text[max(0, m.start() - 200):m.start()])[-1]   # bounded: no n²
         clause = BUT_CLAUSE_RE.split(sentence)[-1]
         clause = NEGATION_OPENER_RE.sub("", clause, count=1)
-        if not NEGATION_RE.search(clause):
+        after = SENTENCE_END_RE.split(text[m.end():m.end() + 200])[0]
+        if not NEGATION_RE.search(clause) and not LATER_AFTER_RE.search(after) and not LATER_BEFORE_RE.search(clause):
             return True
     return False
 
@@ -11167,7 +11179,8 @@ def _created_epoch(rec: dict) -> float | None:
 
 def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
                     started: float | None = None, reply: str = "") -> tuple[int | None, int | None, int | None]:
-    """(open asks this session holds, of them the ones that cover this reply, asks it opened during this
+    """(open asks this session holds, the asks that cover this reply (its own, see below, and any session's
+    the reply names: named_ask_ids), asks it opened during this
     turn in any state, None for a turn without a prompt: no known start), read without the lock and without quarantining a damaged file (read_asks()
     would); (None, None, None) when the file can't be read. An ask covers the reply when it was opened
     during this turn or the reply names its id: an older ask about something else doesn't carry a new
@@ -11183,14 +11196,30 @@ def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, termin
             for v in asks.values()):
         return None, None, None   # an ask kept over a /clear can't be ruled out without the name and terminal
     since = started - 1 if started is not None else time.time() - NO_PROMPT_ASK_WINDOW
-    covering = [k for k, v in mine.items()
-                if (_created_epoch(v) or 0) >= since or (len(str(k)) >= 4 and str(k) in reply)]
+    covering = {str(k) for k, v in mine.items()
+                if (_created_epoch(v) or 0) >= since or (len(str(k)) >= 4 and str(k) in reply)}
+    covering |= named_ask_ids(reply, asks)
     # Only a turn with a prompt has a start: the no-prompt window above is for coverage, not a turn boundary
     # (it would count one ask again in every background turn after it; codex-review 01a21a85).
     opened = None if started is None else sum(
         1 for v in asks.values() if isinstance(v, dict) and ask_is_mine(v, uuid, name, pane, terminal)
         and (_created_epoch(v) or 0) >= started - 1)
     return len(mine), len(covering), opened
+
+
+def named_ask_ids(reply: str, asks: dict) -> set[str]:
+    """Ask ids a reply names, whoever's (layout msg 5d9fc4f6, B-484: 7 of 13 false blocks were taxi-orch
+    lists of ask ids, several of them other sessions' asks): an open ask on this machine named anywhere,
+    in a list or in bold too, and ids right after the word "ask(s)" (the other machine's asks are not here
+    to check). A bare 8-hex token elsewhere may be a commit or a file's hash, so it counts only when it is a
+    known open ask."""
+    tokens = set(ASK_ID_TOKEN_RE.findall(reply))
+    if not tokens:
+        return set()
+    named = {t for t in tokens if isinstance(asks.get(t), dict) and asks[t].get("state") == "open"}
+    for m in ASK_NAMED_RE.finditer(reply):   # unknown here: maybe the other machine's; a closed one never covers
+        named |= {t for t in ASK_ID_TOKEN_RE.findall(m.group(1)) if t not in asks}
+    return named
 
 
 def asks_opened_since(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
