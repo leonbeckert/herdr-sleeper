@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.83"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.84"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -1010,12 +1010,12 @@ SHELLS = {"bash", "sh", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "login"}
 AGENT_COMMS = {"claude": {"claude", "node"}, "opencode": {"opencode", "node", "bun"}, "codex": {"codex", "node"}}
 
 
-def process_table() -> dict[int, tuple[int, str]]:
+def process_table(timeout: float = 15) -> dict[int, tuple[int, str]]:
     """pid -> (ppid, executable name) for every process; {} when ps fails (callers fail closed).
     Names only (`comm`): argument vectors can carry secrets and are not read here."""
     try:
         out = subprocess.run([PS, "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, errors="replace",
-                             timeout=15, check=True).stdout
+                             timeout=timeout, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     table: dict[int, tuple[int, str]] = {}
@@ -3857,20 +3857,72 @@ def own_pane() -> str | None:
     return own_pane_moved()[0]
 
 
+def shell_session() -> str | None:
+    """The Claude session this shell belongs to, as Claude Code names it in its Bash tool's environment
+    (CLAUDE_CODE_SESSION_ID), or None outside one. CLAUDE_CODE_CHILD_SESSION=1 says nothing here: every
+    Claude Bash shell carries it, a fork's and a plain session's alike."""
+    value = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    return value if valid_session_id(value) else None
+
+
+def foreign_session(hit: dict | None) -> str | None:
+    """Why the Claude agent HERDR_PANE_ID leads to is not this caller, else None. A Claude shell names
+    its own session; a /fork shown in a pane of its own runs as a background child below its parent's
+    agent process with the parent's variable (mbp msg 4d1f2a29), so neither the variable nor process
+    ancestry tells the two apart. It is another session when the ids differ and the nearest Claude
+    process above this shell is not the pane's agent (a fork has bg-spare and bg-pty-host between;
+    a plain session's shell is a direct child, so a /clear one side has seen first still passes).
+    Nothing is claimed for the pane then; placing the fork in its own pane needs a proven link
+    between its session and the one Herdr reports there (the two differ)."""
+    mine = shell_session()
+    theirs = ((hit or {}).get("agent_session") or {}).get("value")
+    if not hit or hit.get("agent") != "claude" or not mine or not valid_session_id(theirs) or theirs == mine:
+        return None
+    present, _argv, pid = agent_process(hit["pane_id"], "claude")
+    table = process_table()
+    comms = AGENT_COMMS["claude"]
+    nearest = next((p for p in ancestors(table, os.getpid()) if table.get(p, (0, ""))[1] in comms), None)
+    if present is True and isinstance(pid, int) and pid > 1 and nearest == pid:
+        return None
+    return (f"this shell belongs to Claude session {mine[:8]}, not to the session in {hit['pane_id']} "
+            f"({theirs[:8]}): a /fork or other background child session, which herdr-sleeper cannot place "
+            "in its pane yet (mbp msg 4d1f2a29). Pass --from <your name> to deliver; put questions for the "
+            "owner in your chat until then")
+
+
+def caller_pane(agents: list[dict] | None = None) -> str | None:
+    """own_pane(), but None when the pane's agent is another Claude session than this shell's
+    (foreign_session): a fork's messages and spawns must not name its parent's pane."""
+    pane = own_pane()
+    if not pane or not shell_session():
+        return pane
+    try:
+        agents = list_agents() if agents is None else agents
+    except SleeperError:
+        return None   # unchecked, a fork would pass for its parent again
+    return None if foreign_session(next((a for a in agents if a["pane_id"] == pane), None)) else pane
+
+
 def followed_agent(agents: list[dict]) -> tuple[str | None, dict | None]:
     """(own pane, the agent there). Through a followed (moved) id the agent counts only when this
-    process runs under it (calling_agent's ancestry proof); the plain id is believed as before."""
+    process runs under it (calling_agent's ancestry proof); the plain id is believed as before,
+    unless the pane's agent is another Claude session than this shell's (foreign_session): then
+    (None, None)."""
     pane, moved = own_pane_moved()
     if not pane:
+        return None, None
+    hit = next((a for a in agents if a["pane_id"] == pane), None)
+    if foreign_session(hit):
         return None, None
     if moved:
         me, _why = calling_agent(agents)
         return pane, (me if me and me.get("pane_id") == pane else None)
-    return pane, next((a for a in agents if a["pane_id"] == pane), None)
+    return pane, hit
 
 
 def context_sender(agents: list[dict]) -> str | None:
-    """The calling agent's name (or pane id), when the caller runs inside a Herdr pane."""
+    """The calling agent's name (or pane id), when the caller runs inside a Herdr pane; None when the
+    pane's agent is another Claude session than this shell's (foreign_session)."""
     pane, hit = followed_agent(agents)
     if not pane:
         return None
@@ -3890,7 +3942,8 @@ def cmd_whoami(args: argparse.Namespace) -> int:
     agents = list_agents()
     pane, hit = followed_agent(agents)
     if not pane or not hit or not hit.get("agent"):
-        print("whoami: not run inside a Herdr agent pane", file=sys.stderr)
+        why = foreign_session(next((a for a in agents if a["pane_id"] == own_pane()), None))
+        print(f"whoami: {why}" if why else "whoami: not run inside a Herdr agent pane", file=sys.stderr)
         return 1
     machine = None
     with contextlib.suppress(ConfigError):
@@ -4000,7 +4053,7 @@ def cmd_deliver(args: argparse.Namespace) -> int:
         print(f"deliver: {name} reports no session id; nothing to queue against "
               "(use `herdr agent prompt` for a session that cannot be resumed)", file=sys.stderr)
         return 1
-    from_pane = own_pane()
+    from_pane = caller_pane(agents)
     with mailbox_lock(uuid):
         extra = {k: v for k, v in threading_.items() if v}
         if spooled_from:  # fetch_machine's own call only
@@ -4214,6 +4267,9 @@ def calling_agent(agents: list[dict]) -> tuple[dict | None, str | None]:
         return None, f"{pane} runs {hit.get('agent')}, which herdr-sleeper has no profile for"
     if not valid_session_id((hit.get("agent_session") or {}).get("value")):
         return None, f"{pane} reports no session id yet; try again in a moment"
+    why = foreign_session(hit)
+    if why:
+        return None, why
     present, _argv, pid = agent_process(pane, hit["agent"])
     if present is not True or not isinstance(pid, int) or pid <= 1:
         return None, f"the agent process in {pane} cannot be identified"
@@ -5239,7 +5295,7 @@ def spawn_started(args: argparse.Namespace, cwd: Path, body: str, extra: list[st
         print(f"spawn: {args.name} was to resume session {resumed[:8]} but runs {str(uuid)[:8]}; nothing typed, "
               f"tab {tab} closed", file=sys.stderr)
         return 1
-    from_pane = own_pane()
+    from_pane = caller_pane()
     rec = {"pane": pane, "tab": tab, "workspace": made["tab"].get("workspace_id"), "kind": args.kind,
            "cwd": str(cwd), "by": sender, "from_pane": from_pane, "uuid": uuid if valid_session_id(uuid) else None,
            "at": dt.datetime.now().isoformat(timespec="seconds")}
@@ -5319,7 +5375,7 @@ def spawn_first_prompt(args: argparse.Namespace, pane: str, tab: str, workspace:
         print(f"spawn: {args.name} never showed an empty composer within {OPENCODE_FIRST_PROMPT_SECONDS}s "
               f"(agent_not_ready){hint}; tab {tab} closed", file=sys.stderr)
         return 1
-    from_pane = own_pane()
+    from_pane = caller_pane()
     msg = {"id": hashlib.sha256(f"{sender}\0{pane}\0{time.time_ns()}\0{body}".encode()).hexdigest()[:16],
            "from": sender, "to": None, "at": dt.datetime.now().isoformat(timespec="seconds"), "body": body}
     typed, failed = True, None
@@ -11150,11 +11206,35 @@ def waits_on_owner(text: str) -> str:
     return waits_rule(text)[0]
 
 
-def turn_identity() -> tuple[str | None, str | None, str | None]:
+BG_CHECK_TIMEOUT = 1.0          # the ps a Stop runs to tell a /fork's background session (bg_claude_session)
+
+
+def bg_claude_session(session: str, timeout: float = BG_CHECK_TIMEOUT) -> bool:
+    """Whether the nearest Claude process above this one is a background session with this id, as
+    Claude Code registers it in <config dir>/sessions/<pid>.json (kind "bg"): a /fork shown in a pane
+    of its own runs so, below its parent's agent and with its parent's HERDR_PANE_ID (mbp msgs
+    4d1f2a29, 532a3d0a). Such a session never owns that pane. One ps and one small file, no Herdr
+    call, so it fits a Stop hook's budget; False when anything can't be read."""
+    table = process_table(timeout)
+    nearest = next((p for p in ancestors(table, os.getpid()) if table.get(p, (0, ""))[1] in AGENT_COMMS["claude"]),
+                   None)
+    if nearest is None:
+        return False
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    try:
+        rec = json.loads((base / "sessions" / f"{nearest}.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(rec, dict) and rec.get("kind") == "bg" and rec.get("sessionId") == session
+
+
+def turn_identity(session: str | None = None) -> tuple[str | None, str | None, str | None]:
     """(pane, Herdr name, terminal id) from one short `agent list`; the pane as HERDR_PANE_ID names it
-    (after a move that id is stale and nothing matches: the ask count then rests on the session id)."""
+    (after a move that id is stale and nothing matches: the ask count then rests on the session id).
+    Nothing for a /fork's background session (bg_claude_session): its Stop hook inherits its parent's
+    variable, and `ask` refuses it, so the gate must not send it there, moved pane or not."""
     pane = os.environ.get("HERDR_PANE_ID") or None
-    if not pane:
+    if not pane or (valid_session_id(session) and bg_claude_session(str(session))):
         return None, None, None
     try:
         agents = herdr("agent", "list", timeout=TURN_HERDR_TIMEOUT).get("agents")
@@ -11410,7 +11490,7 @@ def record_turn_end(payload: dict) -> str | None:
     stop_ts = time.time()   # this Stop's mark: the next one counts from here, this one up to here (no overlap)
     origin, chain, started, prev_stop = take_turn(uuid, stop_ts)
     reply = payload.get("last_assistant_message")
-    pane, name, terminal = turn_identity()
+    pane, name, terminal = turn_identity(uuid)
     active = payload.get("stop_hook_active") is not False   # only a plain false may block: never twice in a row
     row = {
         "v": TURN_SCHEMA, "at": dt.datetime.now().isoformat(timespec="seconds"), "session": uuid, "name": name,

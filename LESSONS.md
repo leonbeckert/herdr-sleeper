@@ -76,6 +76,23 @@ processes by argv structure.**
   resolves a pane id before trying a name (`src/app/terminal_targets.rs:79-86`). If the name is taken, fall back to
   another name and log it.
 
+**1.6 A process below an agent is not always that agent: Claude Code's /fork.**
+- *Trap:* the ownership proof was "HERDR_PANE_ID names the pane, and that pane's agent process is an ancestor of
+  the caller". A Claude Code `/fork` that is shown in a pane of its own breaks both halves. It runs as a background
+  worker below its parent's agent process (`zsh <- claude bg-spare <- claude bg-pty-host <- claude <- the
+  parent's agent`) and inherits the parent's HERDR_PANE_ID. The pane that shows it runs a separate interactive
+  client with a session id of its own, so Herdr reports neither the fork's id nor anything that names it. `whoami`,
+  `ask` and `deliver` then acted as the parent, and the fork's asks opened in the parent's tab (MacBook,
+  2026-12-05).
+- *Not a signal:* `CLAUDE_CODE_CHILD_SESSION=1` is set in every Claude Bash shell, a plain session's too.
+- *Instead:* compare the shell's `CLAUDE_CODE_SESSION_ID` with the session Herdr reports for the pane. When they
+  differ and the nearest `claude`/`node` process above the shell is not the pane's agent, the caller is another
+  session: refuse, and claim no pane (a plain session's shell is a direct child of its agent, so a `/clear` that
+  one side has seen first still passes). In a Stop hook, use Claude Code's own registry instead, which needs
+  no Herdr call. If `<config dir>/sessions/<pid>.json` for the nearest Claude process says `kind: bg` with the
+  hook's session, the session doesn't own the pane. A pane that merely reports the shell's session id is no proof
+  either: an inherited variable in a detached process would claim it with no ancestry at all.
+
 ## 2. Herdr restart and restore semantics
 
 **2.1 Terminal ids change on every restore and on nothing else.**

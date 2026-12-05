@@ -71,6 +71,12 @@ def no_real_processes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_outer_claude_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The suite often runs from a Claude Bash shell: its own session id must not meet the fake agents'."""
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_real_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """claude-account's dir is the live one otherwise: without the launcher, no slot is active."""
     monkeypatch.setattr(sleeper, "ACCOUNTS_DIR", tmp_path / "claude-accounts")
@@ -208,7 +214,7 @@ class FakeHerdr:
                     a.pop("agent", None)
                     a.pop("agent_session", None)
 
-    def process_table(self) -> dict[int, tuple[int, str]]:
+    def process_table(self, timeout: float = 15) -> dict[int, tuple[int, str]]:
         table: dict[int, tuple[int, str]] = {50: (1, "zsh")}
         live = set()
         for a in self.agents:
@@ -9818,7 +9824,7 @@ def test_a_held_lock_drops_the_row_instead_of_waiting(
 
 def test_a_failing_stop_leaves_an_error_row_with_the_class_only(
         fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    def boom() -> None:
+    def boom(*_a: Any) -> None:
         raise RuntimeError("secret detail")
     monkeypatch.setattr(sleeper, "turn_identity", boom)
     assert turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID,
@@ -9909,7 +9915,7 @@ def test_a_week_old_marker_is_pruned_on_the_next_prompt(state: Path, monkeypatch
 def test_an_ask_that_may_have_survived_a_clear_is_unknown_without_herdr(
         fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
-    monkeypatch.setattr(sleeper, "turn_identity", lambda: ("w1:p1", None, None))   # agent list timed out
+    monkeypatch.setattr(sleeper, "turn_identity", lambda *_a: ("w1:p1", None, None))   # agent list timed out
     sleeper.write_json(sleeper.ASKS, {"q1": {"state": "open", "uuid": "an-older-session", "asker_agent": "a",
                                              "asker_pane": "w1:p1", "asker_terminal": "t1", "created": 1}})
     assert turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID,
@@ -13546,3 +13552,106 @@ def test_remind_limited_restarts_one_session_per_tick_even_when_the_wake_failed(
     sleeper.TICK_RESTARTS["n"] = 0                # the next tick
     sleeper.remind_limited(agents, sleeper.DEFAULTS, now + 60)
     assert tried == ["w1:p0", "w1:p1"]
+
+
+# ------------------------------------------------------- mbp msg 4d1f2a29: a /fork shown in a pane of its own
+
+FORK = "a629de6b-b351-4e7b-a421-e8a27ff37a12"
+
+
+def _forked_shell(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, session: str = FORK) -> None:
+    """A /fork's shell: its parent's HERDR_PANE_ID (w1:p1, agent pid 101) and process below it, with
+    claude bg-spare (301) between, and Claude's own id for the fork in CLAUDE_CODE_SESSION_ID."""
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+    fake.helpers[301] = "claude"
+    monkeypatch.setattr(sleeper, "ancestors", lambda table, pid: [301, 101, 50, 1])
+
+
+def test_a_fork_is_not_its_parents_pane(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    _forked_shell(fake, monkeypatch)
+    agents = sleeper.list_agents()
+    me, why = sleeper.calling_agent(agents)
+    assert me is None and why and "a629de6b" in why and "/fork" in why
+    assert sleeper.context_sender(agents) is None and sleeper.calling_session() is None
+    assert sleeper.cmd_whoami(types.SimpleNamespace(json=False)) == 1
+    assert "/fork" in capsys.readouterr().err
+    args = types.SimpleNamespace(question="q?", option=None, recommend=None, withdraw=None, list=False,
+                                 all=False, json=False, todo=None, everywhere=False)
+    assert sleeper.cmd_ask(args) == 1 and "/fork" in capsys.readouterr().err and not sleeper.ASKS.exists()
+
+
+def test_a_fork_claims_no_pane_without_a_proven_link(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pane that reports the shell's session id is no proof either (Codex review): an inherited
+    variable in a detached process would claim it with no ancestry at all."""
+    fake.agents.append({**fake.agents[0], "pane_id": "w1:p2", "terminal_id": "t2", "name": "fork-1",
+                        "agent_session": {"value": FORK}, "pid_hint": 102})
+    _forked_shell(fake, monkeypatch)
+    agents = sleeper.list_agents()
+    assert sleeper.calling_agent(agents)[0] is None and sleeper.context_sender(agents) is None
+    assert sleeper.caller_pane(agents) is None and sleeper.caller_pane() is None
+    monkeypatch.setattr(sleeper, "ancestors", lambda table, pid: [])     # detached: nothing above it
+    assert sleeper.calling_agent(sleeper.list_agents())[0] is None
+
+
+def test_a_plain_session_stays_believed_while_its_ids_differ_for_a_moment(fake: FakeHerdr,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", FORK)                  # a /clear Herdr hasn't seen yet
+    monkeypatch.setattr(sleeper, "ancestors", lambda table, pid: [101, 50, 1])
+    agents = sleeper.list_agents()
+    me, why = sleeper.calling_agent(agents)
+    assert why is None and me and me["pane_id"] == "w1:p1"
+    assert sleeper.context_sender(agents) is not None
+    assert sleeper.caller_pane(agents) == "w1:p1"
+    fake.comm = "node"                                                  # Claude installed as a node script
+    assert sleeper.calling_agent(sleeper.list_agents())[1] is None
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", UUID)                  # the usual case: the same id
+    assert sleeper.calling_agent(sleeper.list_agents())[1] is None
+
+
+def _bg_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: int, kind: str, session: str) -> None:
+    """Claude Code's own record of the process (<config dir>/sessions/<pid>.json)."""
+    cfg = tmp_path / "claude-config"
+    (cfg / "sessions").mkdir(parents=True, exist_ok=True)
+    (cfg / "sessions" / f"{pid}.json").write_text(json.dumps({"pid": pid, "kind": kind, "sessionId": session}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+
+
+def test_a_forks_stop_is_not_gated_in_its_parents_pane(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
+                                                       tmp_path: Path) -> None:
+    _forked_shell(fake, monkeypatch)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")                        # a hook has it in its payload only
+    _bg_registry(tmp_path, monkeypatch, 301, "bg", FORK)
+    n = len(fake.calls)
+    assert sleeper.turn_identity(FORK) == (None, None, None) and len(fake.calls) == n   # no Herdr call
+    assert sleeper.turn_identity(UUID)[0] == "w1:p1" and sleeper.turn_identity()[0] == "w1:p1"
+    monkeypatch.setattr(sleeper, "ancestors", lambda table, pid: [101, 50, 1])   # a plain session
+    _bg_registry(tmp_path, monkeypatch, 101, "interactive", UUID)
+    fake.comm = "node"
+    assert sleeper.turn_identity(FORK)[0] == "w1:p1"                    # a /clear the pane hasn't seen yet
+
+
+def test_a_moved_fork_sends_under_no_pane(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake.workspace_labels = {"w1": "ao", "w2": "agents"}
+    assert _move(monkeypatch, "a") == 0                                 # w1:p1 is now w2:p8, the old id an alias
+    _forked_shell(fake, monkeypatch)
+    agents = sleeper.list_agents()
+    assert sleeper.own_pane() == "w2:p8" and sleeper.followed_agent(agents) == (None, None)
+    assert sleeper.context_sender(agents) is None and sleeper.calling_agent(agents)[0] is None
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")                        # its Stop hook, after the move
+    _bg_registry(tmp_path, monkeypatch, 301, "bg", FORK)
+    assert sleeper.turn_identity(FORK) == (None, None, None)
+
+
+def test_caller_pane_fails_closed_for_a_claude_shell(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", FORK)
+
+    def down() -> list[dict[str, Any]]:
+        raise sleeper.SleeperError("herdr down")
+    monkeypatch.setattr(sleeper, "list_agents", down)
+    assert sleeper.caller_pane() is None
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")                        # a plain shell keeps the old answer
+    assert sleeper.caller_pane() == "w1:p1"
