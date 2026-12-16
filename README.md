@@ -1579,7 +1579,9 @@ introduces are marked.
    lower rule is), no background work in the footer (`N shells`,
    `N monitors`, running subagents — patterns from
    [netresearch/herdr-bg-activity](https://github.com/netresearch/herdr-bg-activity)),
-   no shell process below the agent (a background Bash task), and no pending
+   no shell process below the agent (a background Bash task; Claude Code's own
+   git file watchers, a wrapper shell around `git fsmonitor--daemon` whose socket
+   sits in its `claude-<uid>/bash-edit-diff` temp directory, don't count), and no pending
    `ScheduleWakeup` in the transcript tail, and no session cron job anywhere
    in the transcript (the watcher reads it incrementally). The screen is
    read with `--format ansi` for that. The positive-empty-composer check

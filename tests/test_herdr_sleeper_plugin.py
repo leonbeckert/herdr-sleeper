@@ -842,6 +842,74 @@ def test_sleep_waits_while_a_shell_runs_under_the_agent(fake: FakeHerdr) -> None
     assert not slept and "shell process" in outcome and fake.signals == []
 
 
+WATCH_IPC = f"/private/tmp/claude-{os.getuid()}/bash-edit-diff/0-0-f9fc50a6af0456c2/fsmonitor--daemon.ipc"
+
+
+def _watch_table(extra: dict[int, tuple[int, str]] | None = None) -> dict[int, tuple[int, str]]:
+    """The agent (101) with one gitFileWatch wrapper: shell 300 -> git 301 + stopper shell 302."""
+    return {50: (1, "zsh"), 101: (50, "claude"), 300: (101, "bash"), 301: (300, "git"), 302: (300, "bash"),
+            **(extra or {})}
+
+
+def test_claude_file_watch_wrapper_is_no_background_task(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    sockets = {301: [WATCH_IPC]}
+    monkeypatch.setattr(sleeper, "unix_socket_paths", lambda pid: sockets.get(pid, []))
+    table = _watch_table()
+    assert sleeper.claude_file_watchers(table, 101) == {300}
+    assert sleeper.agent_shells(table, 101) == {}
+    monkeypatch.setattr(sleeper, "process_table", lambda timeout=15: _watch_table())
+    assert sleeper.shell_report({"pane_id": "w1:p1"}) in ("none", "unknown")
+    slept, outcome = sleeper.sleep_agent(agent(), 12, set(), dry_run=False)
+    assert "shell process" not in outcome
+
+
+@pytest.mark.parametrize(("extra", "socket"), [
+    ({}, "/private/tmp/elsewhere/fsmonitor--daemon.ipc"),                  # a daemon of the agent's own
+    ({}, None),                                                            # lsof unreadable
+    ({303: (301, "ssh")}, WATCH_IPC),                                      # the git has a child: a real git task
+    ({303: (300, "sed")}, WATCH_IPC),                                      # a third child: a pipeline
+    ({301: (300, "rg")}, WATCH_IPC),                                       # no git at all
+    ({302: (300, "python3")}, WATCH_IPC),                                  # the sibling is no shell
+])
+def test_anything_else_under_the_agent_still_counts(monkeypatch: pytest.MonkeyPatch,
+                                                    extra: dict[int, tuple[int, str]], socket: str | None) -> None:
+    monkeypatch.setattr(sleeper, "unix_socket_paths", lambda pid: None if socket is None else [socket])
+    table = _watch_table(extra)
+    assert sleeper.claude_file_watchers(table, 101) == set()
+    assert 300 in sleeper.agent_shells(table, 101)
+
+
+def test_a_watcher_next_to_a_real_background_shell_still_refuses(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sleeper, "unix_socket_paths", lambda pid: [WATCH_IPC] if pid == 301 else [])
+    table = _watch_table({400: (101, "zsh"), 401: (400, "python3")})
+    assert set(sleeper.agent_shells(table, 101)) == {400, 401}
+
+
+def test_file_watch_socket_is_claudes_of_this_user_only() -> None:
+    ok, uid = sleeper.is_file_watch_socket, os.getuid()
+    assert ok(WATCH_IPC) and ok(f"/tmp/claude-{uid}/bash-edit-diff/abc/fsmonitor--daemon.ipc")
+    assert not ok(f"/tmp/claude-{uid + 1}/bash-edit-diff/abc/fsmonitor--daemon.ipc")      # another user's
+    assert not ok(f"/repo/claude-{uid}/bash-edit-diff/id/fsmonitor--daemon.ipc")          # not the temp root
+    assert not ok(f"/tmp/x/claude-{uid}/bash-edit-diff/id/fsmonitor--daemon.ipc")
+    assert not ok("/repo/.git/fsmonitor--daemon.ipc")
+    assert not ok(f"/tmp/claude-{uid}/bash-edit-diff/a/b/fsmonitor--daemon.ipc")
+    assert not ok(f"/tmp/claude-{uid}/bash-edit-diff/x/fsmonitor--daemon.ipc.evil")
+
+
+@pytest.mark.parametrize("raw", [
+    "p301\nf3\nn{path}\nf5\nn->0x1234\n",                  # macOS: the bare path, peers as ->0x…
+    "p301\nf3\nn{path} type=STREAM\nf5\nnsocket\n",        # Linux: the name carries its type
+])
+def test_unix_socket_paths_reads_both_lsof_dialects(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    out = raw.format(path=WATCH_IPC)
+    monkeypatch.setattr(sleeper.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out, stderr=""))
+    assert sleeper.unix_socket_paths(301) == [WATCH_IPC]
+    monkeypatch.setattr(sleeper.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 2, stdout="", stderr="boom"))
+    assert sleeper.unix_socket_paths(301) is None
+
+
 def _line(**rec: Any) -> str:
     return json.dumps(rec) + "\n"
 

@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.84"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.85"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -1041,6 +1041,79 @@ def descendants(table: dict[int, tuple[int, str]], pid: int) -> dict[int, str]:
     return out
 
 
+# Claude Code's gitFileWatch (2.1.33x on): for the Bash tool's edit diffs it keeps one `git
+# fsmonitor--daemon` per watched checkout, started by Claude itself as a shell of its own,
+# `exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill
+# $stopper`: a shell whose only children are that git and a stopper subshell, which kills the group
+# when Claude's end of stdin closes. It lives as long as the session and is no task of the agent's,
+# but it is a shell under the agent, so every session that ever ran a command in a checkout looked
+# busy and never slept or moved off a limited slot (2026-12-16: 13 of 26 Claude sessions on the two
+# minis, msg 12d34a48). Recognised by that shape AND the daemon's socket in Claude's private
+# temp directory (`<tmp>/claude-<our uid>/bash-edit-diff/<id>/fsmonitor--daemon.ipc`, <tmp> being /tmp,
+# its /private/tmp or the process's temp dir), so a pipeline of the agent's own (`git log | while
+# read …`) and a daemon in some other directory still count as busy. Names and socket paths only.
+FILE_WATCH_IPC_RE = re.compile(r"/claude-([0-9]+)/bash-edit-diff/[A-Za-z0-9_.-]+/fsmonitor--daemon\.ipc")
+
+
+def is_file_watch_socket(path: str) -> bool:
+    """Is path the IPC socket of a Claude gitFileWatch daemon of this user (see above)?"""
+    roots = {"/tmp", "/private/tmp", os.path.realpath("/tmp"), tempfile.gettempdir().rstrip("/"),
+             os.path.realpath(tempfile.gettempdir())}
+    for root in roots:
+        if root and path.startswith(root + "/"):
+            m = FILE_WATCH_IPC_RE.fullmatch(path[len(root):])
+            if m and int(m.group(1)) == os.getuid():
+                return True
+    return False
+
+
+def unix_socket_paths(pid: int) -> list[str] | None:
+    """The paths of the unix sockets a process holds (lsof), or None when that could not be read."""
+    try:
+        proc = subprocess.run([LSOF, "-a", "-p", str(pid), "-U", "-Fn"], capture_output=True, text=True,
+                              errors="replace", timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    # Linux lsof appends the socket's type to the name (`n/path type=STREAM`); macOS gives the bare path.
+    return [re.sub(r" type=[A-Z]+$", "", line[1:]) for line in proc.stdout.splitlines() if line.startswith("n/")]
+
+
+def claude_file_watchers(table: dict[int, tuple[int, str]], pid: int) -> set[int]:
+    """The agent's direct child shells that are Claude Code's gitFileWatch wrappers (see above):
+    exactly a `git` and a shell as children, neither with children of its own, the git holding a
+    fsmonitor socket in Claude's bash-edit-diff directory. Anything unreadable: not a watcher."""
+    kids: dict[int, list[int]] = {}
+    for child, (parent, _comm) in table.items():
+        kids.setdefault(parent, []).append(child)
+    found: set[int] = set()
+    for shell in kids.get(pid, []):
+        if table[shell][1].lstrip("-") not in SHELLS:
+            continue
+        children = kids.get(shell, [])
+        if len(children) != 2 or any(kids.get(c) for c in children):
+            continue
+        names = {table[c][1].lstrip("-"): c for c in children}
+        git = names.get("git")
+        if git is None or not any(n in SHELLS for n in names if n != "git"):
+            continue
+        sockets = unix_socket_paths(git)
+        if sockets and any(is_file_watch_socket(path) for path in sockets):
+            found.add(shell)
+    return found
+
+
+def agent_shells(table: dict[int, tuple[int, str]], pid: int) -> dict[int, str]:
+    """pid's descendants without Claude's file-watch wrappers and what runs under them."""
+    under = descendants(table, pid)
+    for shell in claude_file_watchers(table, pid):
+        under.pop(shell, None)
+        for child in descendants(table, shell):
+            under.pop(child, None)
+    return under
+
+
 def signalable(pid: object, kind: str, table: dict[int, tuple[int, str]]) -> str | None:
     """Why pid must not get our SIGTERM, or None when it may. A pid of 0 or -1 would signal a whole
     process group or every process we own; a reused pid would hit a stranger."""
@@ -1900,7 +1973,7 @@ def busy_reason(agent: dict) -> str | None:
     table = process_table()
     if pid not in table:
         return "process table unreadable (cannot check the agent's children)"
-    shells = [c for c in descendants(table, pid).values() if c.lstrip("-") in SHELLS]
+    shells = [c for c in agent_shells(table, pid).values() if c.lstrip("-") in SHELLS]
     if shells:
         return f"{len(shells)} shell process(es) still run under the agent (background task)"
     uuid = (agent.get("agent_session") or {}).get("value")
@@ -14085,7 +14158,7 @@ def shell_report(agent: dict) -> str:
     table = process_table()
     if present is not True or not isinstance(pid, int) or pid not in table:
         return "unknown"
-    under = descendants(table, pid)
+    under = agent_shells(table, pid)
     shells = [p for p, c in sorted(under.items())
               if c.lstrip("-") in SHELLS and table.get(table[p][0], (0, ""))[1].lstrip("-") not in SHELLS]
     if not shells:
