@@ -1211,6 +1211,7 @@ and delivers only to the sessions its own config names.
 ```toml
 # on each mini
 spool_to = ["mbp"]                     # deliver mbp/NAME (or --machine mbp) lands in the outbox
+spool_accept = ["mbp=dev-mini-setup"]  # optional: refuse mbp/other at once (exit 2) instead of "spooled"
 
 # on the MacBook (machine = "mbp")
 spool_from = ["macmini-prd-muc-01", "macmini-prd-muc-02"]   # saved machines whose outbox it reads
@@ -1235,6 +1236,11 @@ herdr-sleeper fetch [--machine L]      # on the MacBook; its watcher runs `fetch
   `spooled msg …` (or `… is spooled … already` for a retried `--id`); exit 2
   for a body over 16 KiB, a sender that isn't one of this machine's
   sessions, or a hold notice; exit 1 when 1000 messages wait unfetched.
+  With `spool_accept` entries for a label (a copy of that machine's
+  `spool_allow`), a deliver to any other name there exits 2 at once and says
+  whom to send it to, for `deliver`, `--re` replies and `SendMessage` alike, so
+  a sender learns it would have been dropped (v0.1.86). It is a hint kept in
+  step by hand, never the guard: the fetching side's `spool_allow` decides.
   `SendMessage` to `mbp/NAME` is spooled the same way and denied with a reason
   that says so. `deliver --re X` to a message from `mbp` answers by the
   sender's name, never its session id (the allowlist matches names; the

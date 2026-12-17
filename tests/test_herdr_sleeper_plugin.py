@@ -644,7 +644,7 @@ def test_load_config_precedence(state: Path, monkeypatch: pytest.MonkeyPatch) ->
                       "answer_dialogs": True, "limit_monitor": "", "limit_blocker_notify": "", "codex_stuck": True, "auto_resume": True,
                       "auto_resume_max_age_hours": 24.0, "auto_resume_exclude": [], "ask_gate": True,
                       "ask_mirror": True, "mail_only": False, "untrusted": [], "spool_to": [], "spool_from": [],
-                      "spool_allow": [], "spool_banner": ""}
+                      "spool_allow": [], "spool_accept": [], "spool_banner": ""}
     assert set(source.values()) == {"default"}
 
     cfg.write_text('idle = "90m"\nexclude = "orc"\npoll_seconds = 30\nnotify = false\n')
@@ -13723,3 +13723,39 @@ def test_caller_pane_fails_closed_for_a_claude_shell(fake: FakeHerdr, monkeypatc
     assert sleeper.caller_pane() is None
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")                        # a plain shell keeps the old answer
     assert sleeper.caller_pane() == "w1:p1"
+
+
+def test_spool_accept_refuses_a_target_its_fetch_would_drop(state: Path, tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch,
+                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('machine = "mini2"\nexclude = []\nspool_to = ["mbp", "coadmin-monitor"]\n'
+                   'spool_accept = ["mbp=dev-mini-setup", "coadmin-monitor=coadmin-monitor"]\n')
+    monkeypatch.setattr(sleeper, "CONFIG_FILE", cfg)
+    monkeypatch.setattr(sleeper, "OUTBOX", tmp_path / "outbox")
+    assert sleeper.spool_message("mbp", "dev-mini-setup", "a", "lane", None, None)[0] == 0
+    assert sleeper.spool_message("coadmin-monitor", "coadmin-monitor", "b", "lane", None, None)[0] == 0
+    code, text = sleeper.spool_message("mbp", "klinikon-prod-read", "c", "lane", None, "1955cdbc395f422e")
+    assert code == 2 and "not spooled" in text and "send it to mbp/dev-mini-setup" in text
+    code, _ = sleeper.spool_message("coadmin-monitor", "dev-mini-setup", "d", "lane", None, None)
+    assert code == 2                                                 # per fetching machine, not one shared list
+    assert len(list((tmp_path / "outbox" / "mbp").glob("*.json"))) == 1
+    monkeypatch.setenv("HERDR_PANE_ID", "w3:p1")                      # SendMessage goes the same way
+    out = run_hook(monkeypatch, capsys, {"hook_event_name": "PreToolUse", "tool_name": "SendMessage",
+                                         "tool_input": {"to": "mbp/klinikon-prod-read", "message": "results"}})
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "was not spooled" in reason and "mbp/dev-mini-setup" in reason
+    assert len(list((tmp_path / "outbox" / "mbp").glob("*.json"))) == 1
+    cfg.write_text('machine = "mini2"\nexclude = []\nspool_to = ["mbp"]\n')   # no entries: no check (as before)
+    assert sleeper.spool_message("mbp", "klinikon-prod-read", "e", "lane", None, None)[0] == 0
+
+
+def test_spool_accept_config_is_validated(state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "c.toml"
+    monkeypatch.setattr(sleeper, "CONFIG_FILE", cfg)
+    for bad in ('["mbp"]', '["MBP=dev-mini-setup"]', '["mbp=a/b"]', '["mbp=herdr-sleeper"]', '[1]'):
+        cfg.write_text(f"exclude = []\nspool_accept = {bad}\n")
+        with pytest.raises(sleeper.ConfigError, match="spool_accept"):
+            sleeper.load_config()
+    cfg.write_text('exclude = []\nspool_accept = "mbp=dev-mini-setup"\n')
+    assert sleeper.load_config()[0]["spool_accept"] == ["mbp=dev-mini-setup"]

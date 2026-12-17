@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.85"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.86"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -279,6 +279,8 @@ DEFAULTS = {
     "spool_to": [],              # machines that fetch from this one: `deliver LABEL/NAME` lands in the outbox
     "spool_from": [],            # saved machines whose outbox for this machine `fetch` reads (the MacBook)
     "spool_allow": [],           # the only targets a fetched message may reach here (dev-mini-setup)
+    "spool_accept": [],          # "LABEL=NAME": the names a spool_to machine's fetch delivers to; a deliver to
+                                 # LABEL/other is refused here at once instead of dropped there (a hint, not the guard)
     "spool_banner": "",          # this machine's note in front of each fetched message ({sender}); "": SPOOL_BANNER
 }
 
@@ -838,6 +840,16 @@ def load_config() -> tuple[dict, dict[str, str]]:
     bad = [x for x in values["spool_allow"] if not SENDER_RE.fullmatch(x) or reserved_sender(x)]
     if bad:
         raise ConfigError(f"spool_allow must list session names like dev-mini-setup, not {bad!r}")
+    accept = values["spool_accept"]
+    if isinstance(accept, str):
+        accept = [accept]
+    if not isinstance(accept, list) or not all(isinstance(a, str) for a in accept):
+        raise ConfigError('spool_accept must be a list of "LABEL=NAME" strings')
+    for a in accept:
+        label, sep, name = a.partition("=")
+        if not sep or not MACHINE_RE.fullmatch(label) or not SENDER_RE.fullmatch(name) or reserved_sender(name):
+            raise ConfigError(f'spool_accept entry {a!r} must be "LABEL=NAME", like "mbp=dev-mini-setup"')
+    values["spool_accept"] = accept
     if values["watcher"] not in ("plugin", "external"):
         raise ConfigError('watcher must be "plugin" or "external"')
     return values, source
@@ -10728,8 +10740,13 @@ def spool_message(label: str, target: str, body: str, sender: str | None, msg_id
         return 2, f"{target!r} cannot be spooled: name one session ([A-Za-z0-9_.:@-])"
     try:
         me = this_machine()
+        accepted = [a.partition("=")[2] for a in load_config()[0]["spool_accept"] if a.partition("=")[0] == label]
     except ConfigError as exc:
         return 1, f"broken config — {exc}"
+    if accepted and target not in accepted:  # its fetch would drop it: say so now, not "spooled"
+        event("deliver-spool-unaccepted", sender=sender, machine=label, to=target)
+        return 2, (f"{label} takes mail from this machine only for {', '.join(accepted)} and drops every other "
+                   f"target, so {label}/{target} was not spooled: send it to {label}/{accepted[0]}, who forwards it")
     if sender and "/" in sender:  # only this machine's own label may stand in front: the fetcher writes it anyway
         label_, _, rest = sender.partition("/")
         sender = rest if label_ == me else None
