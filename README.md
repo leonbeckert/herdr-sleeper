@@ -1402,7 +1402,8 @@ pane `idle` or `blocked`; mail to it waits and a restart refuses it as a draft.
   anything said since the copy. So each tick compares the claude panes with
   Claude Code's registry (`<config dir>/sessions/<pid>.json`); where the
   running session is a copy of the reported one (`forkedFrom` in its
-  transcript) the watcher reports the new id to Herdr and moves open asks, the
+  transcript) the watcher reports the new id to Herdr (*v0.1.88:* and gives the agent its name
+  back, which Herdr drops with the old id) and moves open asks, the
   slot pin, limit records, a pending `close --self` and queued mail along
   (finished on a later tick if it was cut short). That also repairs a dialog
   somebody answered by hand, and a `/branch`. `carried.json` keeps old -> new

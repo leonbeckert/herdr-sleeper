@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.87"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.88"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -13388,7 +13388,8 @@ def adopt_copied_sessions(agents: list[dict]) -> list[tuple[str, str]]:
             continue
         carried = {k: v for k, v in read_carried().items() if time.time() - v["at"] < CARRIED_KEEP_SECONDS}
         carried.pop(new, None)
-        carried[old] = {"to": new, "at": time.time(), "pane": pane, "done": False}
+        name = agent.get("name")
+        carried[old] = {"to": new, "at": time.time(), "pane": pane, "name": name, "done": False}
         write_json(CARRIED, carried)  # before Herdr learns it: from then on nothing shows the mismatch
         if not report_session(pane, new):
             if CARRY_FAILED.get(pane) != new:
@@ -13399,9 +13400,11 @@ def adopt_copied_sessions(agents: list[dict]) -> list[tuple[str, str]]:
             continue
         CARRY_FAILED.pop(pane, None)
         agent["agent_session"] = {**agent["agent_session"], "value": new}
+        agent["name"] = None  # dropped by Herdr; the old one here would count as an owed one handed over
         settle_carried()
-        event("session-carried", pane=pane, name=agent.get("name"), old=old, uuid=new)
-        say(f"{pane} ({agent.get('name') or '-'}): session {old} was copied and continues as {new}")
+        agent["name"] = (live_agent(new, ready=False) or {}).get("name")
+        event("session-carried", pane=pane, name=name, old=old, uuid=new)
+        say(f"{pane} ({name or '-'}): session {old} was copied and continues as {new}")
         done.append((pane, new))
     return done
 
@@ -13437,6 +13440,13 @@ def settle_carried() -> None:
                 say(f"WARN records of {old} not carried to {rec['to']}: {exc}; every tick retries")
             continue
         CARRY_FAILED.pop(old, None)
+        # Herdr 0.9.5 drops the agent's name with its old id (all four named ones, 2026-12-19)
+        owed = {"uuid": carried_to(old), "name": rec.get("name"), "at": time.time()}
+        live = live_agent(owed["uuid"], ready=False)
+        if live and not live.get("name"):
+            give_name_back(live["pane_id"], owed, None, wait=3)
+        elif live is None and owed["name"] and rec.get("pane"):  # not listed yet: settle_owed_names
+            owe_names(lambda names, pane=rec["pane"], owed=owed: names.__setitem__(pane, owed))
         carried = read_carried()
         if old in carried:
             carried[old]["done"] = True

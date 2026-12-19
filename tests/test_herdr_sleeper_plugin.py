@@ -13803,6 +13803,7 @@ class AccountPane:
                 if "resume" in argv:                      # Herdr 0.9.5 ignores the report without it
                     row = next(a for a in fake.agents if a["pane_id"] == argv[-1])
                     row["agent_session"] = {**row["agent_session"], "value": argv[argv.index("--agent-session-id") + 1]}
+                    row["name"] = None                    # ... and drops the agent's name with the old id
                 return {}
             return real(*argv, **kw)
         monkeypatch.setattr(sleeper, "herdr", herdr)
@@ -13965,7 +13966,7 @@ def test_a_copied_session_is_carried_over(fake: FakeHerdr, tmp_path: Path, monke
         sleeper.queue_message(UUID, "orc", "please rebase", "m1")
     agents = fake.agents
     assert sleeper.adopt_copied_sessions(agents) == [("w1:p1", COPY_UUID)]
-    assert agents[0]["agent_session"]["value"] == COPY_UUID
+    assert agents[0]["agent_session"]["value"] == COPY_UUID and ("agent", "rename", "w1:p1", "a") in fake.calls
     assert sleeper.pinned_slot(COPY_UUID) == "b" and sleeper.pinned_slot(UUID) is None
     assert {k: r["uuid"] for k, r in sleeper.read_asks().items()} == {"k1": COPY_UUID, "k2": ORPHAN}
     data = sleeper.read_limited()
@@ -14230,3 +14231,48 @@ def test_spawn_gives_its_prompt_to_the_session_in_the_new_pane(fake: FakeHerdr, 
     assert _spawn(monkeypatch, checkout, extra=["--resume", SPAWNED_UUID]) == 0
     assert sleeper.read_json(sleeper.SPAWNED)["impl-1"]["uuid"] == (COPY_UUID if moved else SPAWNED_UUID)
     assert any(c[:2] == ("agent", "prompt") for c in fake.calls)
+
+
+def test_the_name_comes_back_although_the_report_was_not_confirmed(fake: FakeHerdr, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """Herdr took the id and dropped the name, the confirming reads failed (or the watcher died there)."""
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    real = sleeper.report_session
+    monkeypatch.setattr(sleeper, "report_session", lambda pane, uuid: real(pane, uuid) and False)
+    assert sleeper.adopt_copied_sessions(fake.agents) == [] and fake.agents[0]["name"] is None
+    sleeper.settle_carried()
+    assert ("agent", "rename", "w1:p1", "a") in fake.calls and sleeper.read_carried()[UUID]["done"] is True
+
+
+def test_the_name_is_owed_while_herdr_does_not_list_the_copy(fake: FakeHerdr, tmp_path: Path) -> None:
+    sleeper.write_json(sleeper.CARRIED, {UUID: {"to": COPY_UUID, "at": time.time(), "pane": "w1:p1", "name": "a",
+                                                "done": False}})
+    row = fake.agents.pop()
+    sleeper.settle_carried()
+    fake.agents.append({**row, "name": None, "agent_session": {**row["agent_session"], "value": COPY_UUID}})
+    sleeper.settle_owed_names(fake.agents, time.time())
+    assert ("agent", "rename", "w1:p1", "a") in fake.calls and not sleeper.read_json(sleeper.NAMES_OWED)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_an_owed_name_survives_the_tick_that_adopted_the_copy(fake: FakeHerdr, tmp_path: Path, fails: bool,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tick's agent list is its own copy of what Herdr says, and older."""
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    cached = json.loads(json.dumps(fake.agents))
+    real = sleeper.live_agent
+    answers = iter([None] if fails else [None, None])                            # not listed yet
+    monkeypatch.setattr(sleeper, "live_agent",
+                        lambda uuid, ready=True: next(answers) if uuid == COPY_UUID else None)
+    if fails:                                                                    # ... and then Herdr does not answer
+        with pytest.raises(StopIteration):
+            sleeper.adopt_copied_sessions(cached)
+    else:
+        assert sleeper.adopt_copied_sessions(cached) == [("w1:p1", COPY_UUID)]
+    sleeper.settle_owed_names(cached, time.time())                               # it is listed by now
+    monkeypatch.setattr(sleeper, "live_agent", real)
+    assert ("agent", "rename", "w1:p1", "a") in fake.calls and not sleeper.read_json(sleeper.NAMES_OWED)
