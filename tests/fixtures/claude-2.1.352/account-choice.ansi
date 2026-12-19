@@ -1,0 +1,22 @@
+dev@macmini-prd-muc-02 acctdlg % claude --resume 2c050596-fcdc-4555-9f2b-4cf44801d171 --model haiku
+[0m[38;2;215;119;87m ▐[0m[38;2;215;119;87m[48;2;0;0;0m▛███▛█   [0m[1mClaude Code [0m[38;2;168;168;168mv2.1.352[0m
+[0m[38;2;215;119;87m▝▜[0m[38;2;215;119;87m[48;2;0;0;0m█████[0m[38;2;215;119;87m█▀  [0m[38;2;168;168;168mHaiku 5.5 with medium effort · Claude Ultra[0m
+[0m[38;2;215;119;87m ▝▝   ▝▝   [0m[38;2;168;168;168m~/scratch/acctdlg[0m
+
+
+[0m[38;2;168;168;168m[48;2;50;50;50m❯ [0m[38;2;255;255;255m[48;2;50;50;50mReply with: ok[0m[48;2;50;50;50m                                                                                                       [0m
+
+[0m[38;2;255;255;255m⏺ [0mok
+
+[0m[38;2;255;204;0m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+  [0m[1m[38;2;255;204;0mThis session belongs to another account[0m
+
+  [0m[38;2;168;168;168mStarted as    [0manother account
+  [0m[38;2;168;168;168mLogged in as  [0mbeta@example.org
+
+  [0m[38;2;153;204;255m❯ Exit Claude Code[0m
+    Change login
+    Copy to beta@example.org and continue
+
+
+  [0m[38;2;168;168;168menter to confirm · esc to exit[0m

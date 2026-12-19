@@ -30,6 +30,7 @@ sleeper.__file__ = str(SCRIPT)  # a real interpreter sets __file__; exec() does 
 exec(compile(SCRIPT.read_text(), str(SCRIPT), "exec"), sleeper.__dict__)
 
 UUID = "20603f77-21a6-4a16-9f2b-77a87efbc665"
+REAL_WATCH_ACCOUNT_DIALOG = sleeper.watch_account_dialog
 ORPHAN = "orphan:20603f77"
 REAL_UUID_LIVE = sleeper.uuid_live_elsewhere  # captured before any fixture stubs it
 REAL_HEAL = getattr(sleeper, "heal_watcher", None)
@@ -80,6 +81,9 @@ def no_outer_claude_session(monkeypatch: pytest.MonkeyPatch) -> None:
 def no_real_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """claude-account's dir is the live one otherwise: without the launcher, no slot is active."""
     monkeypatch.setattr(sleeper, "ACCOUNTS_DIR", tmp_path / "claude-accounts")
+    monkeypatch.setattr(sleeper, "DEFAULT_CLAUDE_JSON", tmp_path / "slot-a.claude.json")
+    monkeypatch.setattr(sleeper, "watch_account_dialog", lambda pane: None)  # starts the plugin; has its own test
+    monkeypatch.setattr(sleeper, "CARRY_FAILED", {})
     monkeypatch.setattr(sleeper, "TICK_RESTARTS", {"n": 0})  # per-tick watcher memory: never one test's into another
 
 
@@ -13759,3 +13763,470 @@ def test_spool_accept_config_is_validated(state: Path, tmp_path: Path, monkeypat
             sleeper.load_config()
     cfg.write_text('exclude = []\nspool_accept = "mbp=dev-mini-setup"\n')
     assert sleeper.load_config()[0]["spool_accept"] == ["mbp=dev-mini-setup"]
+
+
+# ------------------------------------------- v0.1.87: "This session belongs to another account" (B-623)
+
+CLAUDE_2_1_352 = Path(__file__).resolve().parent / "fixtures" / "claude-2.1.352"
+COPY_UUID = "34490ec8-1107-4827-8aba-2a879e8da53c"
+ALPHA, BETA = "alpha@example.org", "beta@example.org"
+
+
+def account_screen(name: str) -> str:
+    return (CLAUDE_2_1_352 / f"{name}.ansi").read_text()
+
+
+def with_cursor(screen: str, option: str) -> str:
+    """The same dialog with the cursor on another option row."""
+    out = []
+    for line in sleeper.strip_ansi(screen).splitlines():
+        bare = line.replace("❯", " ").strip()
+        row = bare in ("Exit Claude Code", "Change login", "Continue", "Go Back") or bare.startswith(
+            ("Copy to ", "Continue, and"))
+        out.append(("  ❯ " if bare.startswith(option) else "    ") + bare if row else line)
+    return "\n".join(out) + "\n"
+
+
+class AccountPane:
+    """Claude's two dialogs in a pane: arrows move the cursor, Enter acts as Claude Code does."""
+
+    def __init__(self, fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch, first: str = "account-choice") -> None:
+        self.fake, self.keys = fake, []  # type: ignore[var-annotated]
+        self.show(first)
+        real = fake.__call__
+
+        def herdr(*argv: Any, **kw: Any) -> Any:
+            if argv[:2] == ("pane", "send-keys"):
+                self.press(argv[3])
+            if argv[:2] == ("pane", "report-agent-session"):
+                fake.calls.append(argv)
+                if "resume" in argv:                      # Herdr 0.9.5 ignores the report without it
+                    row = next(a for a in fake.agents if a["pane_id"] == argv[-1])
+                    row["agent_session"] = {**row["agent_session"], "value": argv[argv.index("--agent-session-id") + 1]}
+                return {}
+            return real(*argv, **kw)
+        monkeypatch.setattr(sleeper, "herdr", herdr)
+
+    def show(self, name: str) -> None:
+        self.name, self.fake.screen = name, account_screen(name)
+
+    def press(self, key: str) -> None:
+        d = sleeper.account_dialog(self.fake.screen)
+        self.keys.append(key)
+        if d is None:
+            return
+        row = d.rows[d.at]
+        if key in ("up", "down"):
+            to = min(max(d.at + (1 if key == "down" else -1), 0), len(d.rows) - 1)
+            self.fake.screen = with_cursor(self.fake.screen, d.rows[to])
+        elif row.startswith("Copy to "):
+            self.show("account-confirm")
+            self.fake.screen = self.fake.screen.replace(BETA, d.email)
+        elif row == "Continue":
+            self.show("account-copied")
+        else:
+            pytest.fail(f"Enter on {row!r}")
+
+
+def on_slot(fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str = "b") -> None:
+    d = accounts(tmp_path, slot, {101: slot})
+    (d / "b").mkdir(exist_ok=True)
+    (d / "b" / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": BETA}}))
+    sleeper.DEFAULT_CLAUDE_JSON.write_text(json.dumps({"oauthAccount": {"emailAddress": ALPHA}}))
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: 999.0)
+
+
+def runs_copy(tmp_path: Path, pid: int = 101, new: str = COPY_UUID, parent: str = UUID, written: float = 1_000.0) -> None:
+    """Claude Code's registry and the copy's transcript, as 2.1.352 writes them."""
+    reg = tmp_path / "sessions" / f"{pid}.json"
+    reg.parent.mkdir(exist_ok=True)
+    reg.write_text(json.dumps({"pid": pid, "sessionId": new, "kind": "interactive"}))
+    os.utime(reg, (written, written))
+    p = transcript(tmp_path, new, 0)
+    p.write_text(json.dumps({"type": "session-owner", "sessionId": new}) + "\n"
+                 + json.dumps({"type": "user", "sessionId": new, "forkedFrom": {"sessionId": parent}}) + "\n")
+
+
+def test_account_dialog_reads_only_the_live_dialog() -> None:
+    d = sleeper.account_dialog(account_screen("account-choice"))
+    assert d and (d.step, d.email, d.at, d.target) == (sleeper.ACCOUNT_CHOICE, BETA, 0, 2)
+    d = sleeper.account_dialog(account_screen("account-choice-known"))       # the variant with four options
+    assert d and d.email == ALPHA and len(d.rows) == 4 and d.rows[d.target].startswith(f"Copy to {ALPHA}")
+    d = sleeper.account_dialog(account_screen("account-confirm"))
+    assert d and (d.step, d.email, d.rows) == (sleeper.ACCOUNT_CONFIRM, BETA, ("Continue", "Go Back"))
+    assert (d.at, d.target) == (1, 0)
+    plain = sleeper.strip_ansi(account_screen("account-choice"))
+    assert sleeper.account_dialog(plain + "\n────────\n") is not None          # 2.1.350 drew a rule below it
+    for quoted in (plain + EMPTY_SCREEN, plain + "\n────────\n❯ Copy to " + BETA + " and continue\n────────\n  footer\n"):
+        assert sleeper.account_dialog(quoted) is None                         # a transcript that shows it
+    assert sleeper.account_dialog(plain.replace(f"Copy to {BETA}", f"Copy to {ALPHA}")) is None   # emails disagree
+    assert sleeper.account_dialog(plain.replace("Copy to", "Merge into")) is None
+    assert sleeper.account_dialog(plain.replace("❯", " ")) is None
+    assert sleeper.account_dialog(PERMISSION) is None and sleeper.account_dialog(None) is None
+    wrapped = plain.replace(f"Copy to {BETA} and continue", f"Copy to {BETA}\n    and continue")
+    assert sleeper.account_dialog(wrapped) is not None                        # a narrow pane
+
+
+@pytest.mark.parametrize("first", ["account-choice", "account-choice-named", "account-choice-known"])
+def test_account_dialog_is_answered_with_copy_and_continue(fake: FakeHerdr, tmp_path: Path, first: str,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch, "a" if first == "account-choice-known" else "b")  # -named: a titled rule below it
+    pane = AccountPane(fake, monkeypatch, first)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)                                  # idle, unfocused: the first sighting
+    assert pane.keys == ["down", "down", "enter", "up", "enter"] and pane.name == "account-copied"
+    assert _event_rows("dialog-answered")[-1]["kind"] == "account"
+
+
+def test_account_dialog_in_a_focused_pane_waits_for_a_second_sighting(fake: FakeHerdr, tmp_path: Path,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    fake.agents[0]["focused"] = True
+    pane = AccountPane(fake, monkeypatch)
+    clock = {"t": time.time()}
+    monkeypatch.setattr(sleeper.time, "time", lambda: clock["t"])
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert pane.keys == []
+    clock["t"] += 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert pane.name == "account-copied"
+
+
+def test_account_dialog_that_appears_after_the_first_look_is_still_answered(fake: FakeHerdr, tmp_path: Path,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """Herdr's state and its seq stay the same while the dialog comes up: "no dialog" is not final."""
+    on_slot(fake, tmp_path, monkeypatch)
+    pane = AccountPane(fake, monkeypatch)
+    fake.screen = "Accessing workspace:\n"
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    pane.show("account-choice")
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert pane.name == "account-copied"
+
+
+def test_account_dialog_is_refused_for_any_other_account(fake: FakeHerdr, tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch, "a")                                 # the dialog offers beta, slot a is alpha
+    pane = AccountPane(fake, monkeypatch)
+    for _ in range(2):
+        sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert pane.keys == [] and len(_event_rows("unknown-dialog")) == 1        # once per state
+    (sleeper.ACCOUNTS_DIR / "b" / ".claude.json").unlink()
+    (sleeper.ACCOUNTS_DIR / "run" / "101").write_text("b\n")
+    os.utime(sleeper.ACCOUNTS_DIR / "run" / "101", (1_000, 1_000))
+    assert sleeper.account_answer_for("w1:p1", UUID)[0] is None               # the slot's account is unknown
+    (sleeper.ACCOUNTS_DIR / "run" / "101").write_text("explicit\n")
+    monkeypatch.setattr(sleeper, "session_account", lambda pid: "explicit")
+    assert "by hand" in sleeper.account_answer_for("w1:p1", UUID)[1]
+
+
+def test_account_dialog_of_a_pinned_session_is_answered_only_on_its_pin(fake: FakeHerdr, tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    pin(UUID, "a")
+    assert "pinned to slot a" in sleeper.account_answer_for("w1:p1", UUID)[1]
+    pin(UUID, "b")
+    assert sleeper.account_answer_for("w1:p1", UUID) == (BETA, "")
+
+
+def test_account_dialog_enter_is_never_sent_twice(fake: FakeHerdr, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    sent: list[str] = []
+    fake.screen = with_cursor(account_screen("account-choice"), "Copy to")    # and it stays like that
+    monkeypatch.setattr(sleeper, "herdr", lambda *a, **k: sent.append(a[3]) or {})
+    ticks = iter(range(1000))
+    monkeypatch.setattr(sleeper.time, "monotonic", lambda: next(ticks))
+    assert sleeper.answer_account_dialog("w1:p1", BETA)[0] == "stuck" and sent == ["enter"]
+    fake.screen = account_screen("account-choice")                            # the cursor never moves
+    sent.clear()
+    assert sleeper.answer_account_dialog("w1:p1", BETA)[0] == "stuck"
+    assert sent == ["down"] * sleeper.ACCOUNT_KEYS_MAX
+
+
+def test_dry_run_and_answer_dialogs_off_press_nothing(fake: FakeHerdr, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    pane = AccountPane(fake, monkeypatch)
+    sleeper.watch_tick({}, {**sleeper.DEFAULTS, "dry_run": True})
+    sleeper.watch_tick({}, {**sleeper.DEFAULTS, "answer_dialogs": False})
+    assert pane.keys == []
+
+
+def test_a_copied_session_is_carried_over(fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The copy is a new session id Herdr never hears of: mail, asks, pin and limit records follow it."""
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    pin(UUID, "b")
+    sleeper.write_json(sleeper.ASKS, {"k1": {"uuid": UUID, "state": "open"}, "k2": {"uuid": ORPHAN, "state": "open"}})
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": time.time()}}, "inline": {
+        f"{UUID}:a:9": {"uuid": UUID, "slot": "a", "at": time.time()}}})
+    with sleeper.mailbox_lock(UUID):
+        sleeper.queue_message(UUID, "orc", "please rebase", "m1")
+    agents = fake.agents
+    assert sleeper.adopt_copied_sessions(agents) == [("w1:p1", COPY_UUID)]
+    assert agents[0]["agent_session"]["value"] == COPY_UUID
+    assert sleeper.pinned_slot(COPY_UUID) == "b" and sleeper.pinned_slot(UUID) is None
+    assert {k: r["uuid"] for k, r in sleeper.read_asks().items()} == {"k1": COPY_UUID, "k2": ORPHAN}
+    data = sleeper.read_limited()
+    assert list(data["sessions"]) == [COPY_UUID] and list(data["inline"]) == [f"{COPY_UUID}:a:9"]
+    assert not sleeper.pending_mail(UUID) and len(sleeper.pending_mail(COPY_UUID)) == 1
+    with sleeper.mailbox_lock(UUID):                                          # ... and mail that comes in later
+        sleeper.queue_message(UUID, "orc", "and push", "m2")
+    sleeper.carry_mail()
+    assert len(sleeper.pending_mail(COPY_UUID)) == 2
+    assert sleeper.resolve_target(UUID, agents, {})[1]["pane_id"] == "w1:p1"  # addressed by its old id
+    assert sleeper.adopt_copied_sessions(agents) == [] and len(_event_rows("session-carried")) == 1
+
+
+def test_mail_stays_with_an_original_that_runs_again(fake: FakeHerdr, tmp_path: Path) -> None:
+    sleeper.write_json(sleeper.CARRIED, {UUID: {"to": COPY_UUID, "at": time.time(), "pane": "w1:p9"}})
+    with sleeper.mailbox_lock(UUID):
+        sleeper.queue_message(UUID, "orc", "x", "m1")
+    sleeper.carry_mail()                                                      # UUID runs in w1:p1
+    assert len(sleeper.pending_mail(UUID)) == 1
+
+
+def test_only_a_proven_copy_is_adopted(fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path, parent=ORPHAN_PARENT)                                 # another session, not a copy of this one
+    assert sleeper.adopt_copied_sessions(fake.agents) == []
+    runs_copy(tmp_path, written=10.0)                                         # a registry file of a reused pid
+    assert sleeper.adopt_copied_sessions(fake.agents) == []
+    runs_copy(tmp_path)
+    sleeper.write_json(sleeper.JOURNAL, {"w1:p1": {"pane_id": "w1:p1", "uuid": UUID, "kind": "claude", "phase": "waking"}})
+    assert sleeper.adopt_copied_sessions(fake.agents) == []                   # the wake settles first
+    sleeper.write_json(sleeper.JOURNAL, {})
+    assert sleeper.adopt_copied_sessions(fake.agents) == [("w1:p1", COPY_UUID)]
+
+
+ORPHAN_PARENT = "00000000-21a6-4a16-9f2b-77a87efbc665"
+
+
+def test_a_copy_is_never_slept_under_the_old_id(fake: FakeHerdr, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resumed on the old transcript it would have lost everything since the copy."""
+    on_slot(fake, tmp_path, monkeypatch)
+    runs_copy(tmp_path)                                                       # Herdr refuses the new id (plain fake)
+    monkeypatch.setattr(sleeper, "herdr", lambda *a, **k: {} if a[:2] == ("pane", "report-agent-session") else fake(*a, **k))
+    for _ in range(2):
+        assert sleeper.adopt_copied_sessions(fake.agents) == []
+    assert len(_event_rows("session-carry-failed")) == 1
+    with sleeper.locked():
+        did, outcome = sleeper.sleep_agent(fake.agents[0], 1.0, set(), dry_run=False)
+    assert not did and "a copy of the session Herdr reports" in outcome
+    assert not [s for s in fake.signals if s[1]]
+
+
+def test_answer_account_dialog_command(fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    run = lambda target, wait=0: sleeper.cmd_answer_account_dialog(  # noqa: E731
+        types.SimpleNamespace(target=target, wait=wait, detach=False))
+    pane = AccountPane(fake, monkeypatch, "account-copied")
+    assert run("w1:p1") == 1 and "no key pressed" in capsys.readouterr().err   # nothing to answer
+    assert run("w9:p9") == 2 and run("w1:p1", wait=5) == 0 and pane.keys == []
+    pane.show("account-choice")
+    runs_copy(tmp_path)
+    assert run("a") == 0                                                      # by name too
+    assert f"continues as {COPY_UUID}" in capsys.readouterr().out
+    assert fake.agents[0]["agent_session"]["value"] == COPY_UUID
+
+
+def test_a_resume_starts_the_dialog_helper(fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(sleeper, "watch_account_dialog", seen.append)
+    with sleeper.locked():
+        assert sleeper.sleep_agent(fake.agents[0], 1.0, set(), dry_run=False)[0]
+        sleeper.wake_entry(journal()["w1:p1"])
+    assert seen == ["w1:p1"]
+    ran: list[Any] = []
+    monkeypatch.setattr(sleeper.subprocess, "run", lambda argv, **kw: ran.append((argv, kw["env"])))
+    REAL_WATCH_ACCOUNT_DIALOG("w1:p1")
+    assert ran == []                                                          # no launcher: one account only
+    accounts(tmp_path, "b")
+    REAL_WATCH_ACCOUNT_DIALOG("w1:p1")
+    argv, env = ran[0]
+    assert argv[2:4] == ["answer-account-dialog", "w1:p1"] and "--detach" in argv
+    assert env["HERDR_PLUGIN_STATE_DIR"] == str(sleeper.STATE_DIR) and env["HERDR_SESSION"] == "default"
+    sleeper.CONFIG_FILE.write_text("answer_dialogs = false\nexclude = []\n")
+    REAL_WATCH_ACCOUNT_DIALOG("w1:p1")
+    assert len(ran) == 1
+
+
+def test_a_wake_that_comes_up_at_a_dialog_is_a_wake(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Herdr 0.9.5: `agent start` -> agent_not_ready "... is blocked during startup", with the session running."""
+    def herdr(*argv: Any, **kw: Any) -> Any:
+        out = fake(*argv, **kw)
+        if argv[:2] == ("agent", "start"):
+            exc = sleeper.SleeperError(f"agent_not_ready: agent a is {why}")
+            exc.code = "agent_not_ready"
+            raise exc
+        return out
+    with sleeper.locked():
+        assert sleeper.sleep_agent(fake.agents[0], 1.0, set(), dry_run=False)[0]
+        fake.stub_panes.clear()
+        row = journal()["w1:p1"]
+        monkeypatch.setattr(sleeper, "herdr", herdr)
+        why = "blocked during startup and is not ready for prompts"
+        assert sleeper.wake_entry(row) is True
+    assert journal() == {} and "wake-failed" not in events()
+    assert not sleeper.started_blocked(sleeper.SleeperError("blocked during startup"))
+
+
+def test_a_copy_of_a_copy_is_adopted_and_never_slept_before(fake: FakeHerdr, tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two copies before the watcher looked: the last one names only its direct parent (Codex 01a28b9b)."""
+    on_slot(fake, tmp_path, monkeypatch)
+    between = "11111111-1107-4827-8aba-2a879e8da53c"
+    runs_copy(tmp_path, new=between)
+    runs_copy(tmp_path, parent=between)
+    with sleeper.locked():
+        did, outcome = sleeper.sleep_agent(fake.agents[0], 1.0, set(), dry_run=False)
+    assert not did and COPY_UUID in outcome
+    AccountPane(fake, monkeypatch, "account-copied")
+    assert sleeper.adopt_copied_sessions(fake.agents) == [("w1:p1", COPY_UUID)]
+    runs_copy(tmp_path, new=between, parent=COPY_UUID)                        # a damaged chain ends
+    assert not sleeper.is_copy_of(between, ORPHAN_PARENT)
+
+
+def test_a_carry_over_cut_short_is_finished_later(fake: FakeHerdr, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    sleeper.write_json(sleeper.ASKS, {"k1": {"uuid": UUID, "state": "open"}})
+    real = sleeper.carry_records
+    monkeypatch.setattr(sleeper, "carry_records", lambda old, new: (_ for _ in ()).throw(OSError("disk full")))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert fake.agents[0]["agent_session"]["value"] == COPY_UUID              # Herdr knows, the records don't
+    assert sleeper.read_asks()["k1"]["uuid"] == UUID
+    monkeypatch.setattr(sleeper, "carry_records", real)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert sleeper.read_asks()["k1"]["uuid"] == COPY_UUID
+    assert sleeper.read_carried()[UUID]["done"] is True
+
+
+def test_replies_and_a_pending_self_close_follow_the_copy(fake: FakeHerdr, tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    with sleeper.mailbox_lock(UUID):
+        sleeper.queue_message(UUID, "orc", "x", "0123456789abcdef")
+    sleeper.write_json(sleeper.SELF_CLOSE, {UUID: {"at": time.time(), "name": "a"}})
+    assert sleeper.adopt_copied_sessions(fake.agents) == [("w1:p1", COPY_UUID)]
+    assert sleeper.reply_target("0123456789abcdef", COPY_UUID) == "orc" or sleeper.reply_target(
+        "0123456789abcdef", COPY_UUID).endswith("/orc")
+    with pytest.raises(sleeper.SleeperError, match="not sent to you"):
+        sleeper.reply_target("0123456789abcdef", ORPHAN_PARENT)
+    assert list(sleeper.read_self_closes()) == [COPY_UUID]
+
+
+def test_an_owner_answer_filed_for_the_original_counts_in_the_copy(fake: FakeHerdr, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also before the watcher carried it over: the hook sees the copy's id at once, Herdr does not."""
+    runs_copy(tmp_path)
+    rec = {"id": "0123456789abcdef", "to": UUID, "kind": sleeper.OWNER_ANSWER, "from": "owner"}
+    monkeypatch.setattr(sleeper, "archived", lambda ref: rec)
+    m = re.match(r"(?P<peer>x)?(?P<answer>[0-9a-f]{16})(?P<id>y)?(?P<sender>z)?", "0123456789abcdef")
+    assert m and sleeper.envelope_kind(m, COPY_UUID) == "ask-answer" == sleeper.envelope_kind(m, UUID)
+    assert sleeper.envelope_kind(m, ORPHAN_PARENT) is None
+
+
+@pytest.mark.parametrize("trust", [False, True])
+def test_spawn_resume_gets_past_the_account_dialog(fake: FakeHerdr, checkout: Path, state: Path, tmp_path: Path,
+                                                   trust: bool, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    """Herdr calls the start failed while the dialog shows; the helper answers it, the copy is the session
+    asked for. A folder-trust prompt is still a failed start."""
+    _resumable(state, os.path.realpath(checkout))
+    runs_copy(tmp_path, pid=9999, parent=SPAWNED_UUID)
+    fake.resume_is_spawn, fake.start_uuid = True, COPY_UUID
+    helped: list[str] = []
+    monkeypatch.setattr(sleeper, "watch_account_dialog", helped.append)
+    reads = iter([account_screen("account-choice")] * 4)
+    monkeypatch.setattr(sleeper, "herdr_screen", lambda pane: "Quick safety check: do you trust this folder?\n"
+                        if trust else next(reads, EMPTY_SCREEN))
+
+    def herdr(*argv: Any, **kw: Any) -> Any:
+        out = fake(*argv, **kw)
+        if argv[:2] == ("agent", "start"):
+            exc = sleeper.SleeperError("agent_not_ready: agent impl-1 is blocked during startup")
+            exc.code = "agent_not_ready"
+            raise exc
+        return out
+    monkeypatch.setattr(sleeper, "herdr", herdr)
+    code = _spawn(monkeypatch, checkout, extra=["--resume", SPAWNED_UUID])
+    err = capsys.readouterr().err
+    assert helped == ["w1:p8"]
+    if trust:
+        assert code == 1 and "folder-trust" in err and ("tab", "close", "w1:t8") in fake.calls
+    else:
+        assert code == 0 and ("tab", "close", "w1:t8") not in fake.calls
+        assert sleeper.read_json(sleeper.SPAWNED)["impl-1"]["uuid"] == COPY_UUID
+
+
+def test_a_pin_that_cannot_move_keeps_the_carry_over_open(fake: FakeHerdr, tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    on_slot(fake, tmp_path, monkeypatch)
+    AccountPane(fake, monkeypatch, "account-copied")
+    runs_copy(tmp_path)
+    pin(UUID, "b")
+    sleeper.write_json(sleeper.SPAWNED, {"a": {"uuid": UUID, "by": "orc"}})
+    real = os.rename
+
+    def rename(src: Any, dst: Any) -> None:
+        if "pins" in str(src):
+            raise PermissionError(13, "denied")
+        real(src, dst)
+    monkeypatch.setattr(sleeper.os, "rename", rename)
+    assert sleeper.adopt_copied_sessions(fake.agents) == [("w1:p1", COPY_UUID)]
+    sleeper.settle_carried()
+    assert sleeper.read_carried()[UUID]["done"] is False and len(_event_rows("session-carry-failed")) == 1
+    with sleeper.locked():                                                    # a restart now would miss the pin
+        did, outcome = sleeper.sleep_agent(fake.agents[0], 1.0, set(), dry_run=False)
+    assert not did and "not carried over yet" in outcome
+    assert sleeper.not_carried(101, COPY_UUID) and "not carried" in sleeper.restart_in_place(
+        fake.agents[0], 1.0, 600.0, "account b", "account a", "account", sleeper.DEFAULTS, time.time())
+    monkeypatch.setattr(sleeper.os, "rename", real)
+    sleeper.settle_carried()
+    assert sleeper.read_carried()[UUID]["done"] is True and sleeper.pinned_slot(COPY_UUID) == "b"
+    assert sleeper.read_json(sleeper.SPAWNED)["a"]["uuid"] == COPY_UUID
+
+
+def test_mail_to_a_half_carried_copy_cancels_the_originals_close(fake: FakeHerdr, tmp_path: Path) -> None:
+    fake.agents[0]["agent_session"] = {**fake.agents[0]["agent_session"], "value": COPY_UUID}
+    sleeper.write_json(sleeper.CARRIED, {UUID: {"to": COPY_UUID, "at": time.time(), "pane": "w1:p1", "done": False}})
+    sleeper.write_json(sleeper.SELF_CLOSE, {UUID: {"at": time.time(), "name": "a"}})
+    fake.screen = EMPTY_SCREEN
+    with sleeper.mailbox_lock(COPY_UUID):
+        sleeper.queue_message(COPY_UUID, "orc", "one more thing", "0123456789abcdef")
+        sleeper.type_mail("w1:p1", COPY_UUID, "a")
+    typed = next(c for c in fake.calls if c[:2] == ("agent", "prompt"))
+    assert sleeper.SELF_CLOSE_CANCELLED in typed[3] and sleeper.read_self_closes() == {}
+    sleeper.settle_carried()
+    assert sleeper.read_self_closes() == {} and sleeper.read_carried()[UUID]["done"] is True
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_spawn_gives_its_prompt_to_the_session_in_the_new_pane(fake: FakeHerdr, checkout: Path, state: Path,
+                                                               tmp_path: Path, moved: bool,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """An original reopened on purpose keeps its prompt although a copy of it exists; carried over while
+    spawn ran, the copy gets it."""
+    _resumable(state, os.path.realpath(checkout))
+    runs_copy(tmp_path, pid=9999, parent=SPAWNED_UUID)
+    sleeper.write_json(sleeper.CARRIED, {SPAWNED_UUID: {"to": COPY_UUID, "at": time.time(), "pane": "w1:p3", "done": True}})
+    fake.resume_is_spawn = True
+
+    def herdr(*argv: Any, **kw: Any) -> Any:
+        if moved and argv[:2] == ("pane", "get") and any(a["pane_id"] == "w1:p8" for a in fake.agents):
+            row = next(a for a in fake.agents if a["pane_id"] == "w1:p8")
+            row["agent_session"] = {**(row.get("agent_session") or {}), "value": COPY_UUID}
+        return fake(*argv, **kw)
+    monkeypatch.setattr(sleeper, "herdr", herdr)
+    assert _spawn(monkeypatch, checkout, extra=["--resume", SPAWNED_UUID]) == 0
+    assert sleeper.read_json(sleeper.SPAWNED)["impl-1"]["uuid"] == (COPY_UUID if moved else SPAWNED_UUID)
+    assert any(c[:2] == ("agent", "prompt") for c in fake.calls)

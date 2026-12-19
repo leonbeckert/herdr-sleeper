@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.86"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.87"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -214,6 +214,7 @@ ARCHIVE = STATE_DIR / "messages"               # <msg id>.json: each relayed mes
 INSOMNIA = STATE_DIR / "insomnia.json"         # session id -> claim: sessions that never sleep (never quarantined)
 TURN_ENDS = STATE_DIR / "turn-ends.jsonl"       # one row per Claude turn end, metadata only (`turn-ends`)
 NAMES_OWED = STATE_DIR / "names.json"          # pane -> {uuid, name, at}: names a woken agent gets once Herdr lists it
+CARRIED = STATE_DIR / "carried.json"            # old session id -> {to, at, pane}: a copy took its pane (v0.1.87)
 STUBS = STATE_DIR / "stubs"                     # <uuid>.pid: a running wake stub that follows a moved pane (B-465)
 
 LEGACY_STATE_DIR = Path(os.environ.get("HERDR_SLEEPER_STATE")
@@ -2475,6 +2476,10 @@ def restore_label(pane: str, entry: dict, current: str | None) -> None:
 
 # -------------------------------------------------------------------- sleep
 
+COPY_NOT_CARRIED = "it runs {copy}, a copy of the session Herdr reports (the watcher carries it over first)"
+CARRY_UNFINISHED = "the pin or other records of the session it was copied from, {old}, are not carried over yet"
+
+
 def sleep_agent(agent: dict, idle_hours: float, exclude: set[str], dry_run: bool,
                 idle_since: float | None = None, allow_focused: bool = False,
                 notify_enabled: bool = True, restart: bool = False) -> tuple[bool, str]:
@@ -2506,6 +2511,9 @@ def sleep_agent(agent: dict, idle_hours: float, exclude: set[str], dry_run: bool
         replay, why = replayable_argv(raw_argv)
         if replay is None:
             return False, why or "argv not replayable"
+        copy = not_carried(pid, uuid) if kind == "claude" else None
+        if copy:
+            return False, f"refused: {copy}"
         row = snapshot_row(pane)
         if row is not None and inherits_flags(row, uuid, raw_argv, agent.get("terminal_id"), pid):
             # restored by Herdr after a restart with no flags; wake it with the ones it was started with
@@ -2688,7 +2696,7 @@ def stub_argv(pane: str, uuid: str) -> list[str]:
 def set_state_dir(state_dir: Path) -> None:
     """Point every state path at state_dir (the stub inherits no plugin env; the sleep side types it)."""
     global STATE_DIR, JOURNAL, SNAPSHOT, EVENTS, LOGFILE, LOCK, WATCHER_PID, WATCHER_LOCK, IDLE_FILE, STOPPED
-    global MAILBOX, DELIVERED, WATCHER_MISSING, ASKS, ARCHIVE, STUBS, TURN_ENDS
+    global MAILBOX, DELIVERED, WATCHER_MISSING, ASKS, ARCHIVE, STUBS, TURN_ENDS, CARRIED
     STATE_DIR = state_dir
     JOURNAL, SNAPSHOT, EVENTS = STATE_DIR / "sleeping.json", STATE_DIR / "panes.json", STATE_DIR / "events.jsonl"
     LOGFILE, LOCK, WATCHER_PID = STATE_DIR / "sleeper.log", STATE_DIR / "lock", STATE_DIR / "watcher.pid"
@@ -2698,6 +2706,7 @@ def set_state_dir(state_dir: Path) -> None:
     ASKS = STATE_DIR / "asks.json"
     ARCHIVE = STATE_DIR / "messages"
     STUBS = STATE_DIR / "stubs"
+    CARRIED = STATE_DIR / "carried.json"
     TURN_ENDS = STATE_DIR / "turn-ends.jsonl"
 
 
@@ -2892,6 +2901,8 @@ def cmd_stub(pane: str, uuid: str, state_dir: str | None = None) -> int:
         event("woke", pane=pane, name=name, uuid=uuid, via="stub", slept_at=cur.get("slept_at"))
         with contextlib.suppress(OSError, termios.error, ValueError):
             termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)  # keys typed while waking must not reach the composer
+        if kind == "claude":
+            watch_account_dialog(pane)
         os.execvp(binary, [kind, *argv])
     except (Exception, KeyboardInterrupt) as exc:  # anything before the exec took: the row goes back at once
         with locked():
@@ -2917,6 +2928,28 @@ def drop_row(journal: dict, pane: str, uuid: str) -> None:
     if isinstance(journal.get(pane), dict) and journal[pane].get("uuid") == uuid:
         journal.pop(pane)
         write_json(JOURNAL, journal)
+
+
+def started_blocked(exc: SleeperError) -> bool:
+    """`agent start` fails with agent_not_ready ("blocked during startup") when the agent came up at a
+    dialog, such as the account one (Herdr 0.9.5): started all the same, and named."""
+    return getattr(exc, "code", None) == "agent_not_ready" and "blocked during startup" in str(exc)
+
+
+def past_account_dialog(pane: str) -> bool:
+    """Whether a resume that came up blocked gets past the account dialog to its composer (the helper
+    started with it answers). Any other dialog, such as folder trust, stays a failed start."""
+    seen = False
+    for look in range(ACCOUNT_SPAWN_SECONDS * 2):
+        screen = herdr_screen(pane)
+        if account_dialog(screen):
+            seen = True
+        elif composer_state(screen)[0] == "empty":
+            return True
+        elif not seen and look > 10:
+            return False
+        time.sleep(0.5)
+    return False
 
 
 def wake_entry(entry: dict, via: str = "command", key: str | None = None) -> bool | str:
@@ -3040,11 +3073,18 @@ def wake_entry(entry: dict, via: str = "command", key: str | None = None) -> boo
         return False
 
     def start(agent_name: str) -> dict:
-        return herdr("agent", "start", agent_name, "--kind", kind, "--pane", pane, "--timeout", str(WAKE_TIMEOUT_MS),
-                     "--", *argv, timeout=WAKE_TIMEOUT_MS / 1000 + 30)
+        try:
+            return herdr("agent", "start", agent_name, "--kind", kind, "--pane", pane, "--timeout",
+                         str(WAKE_TIMEOUT_MS), "--", *argv, timeout=WAKE_TIMEOUT_MS / 1000 + 30)
+        except SleeperError as exc:
+            if not started_blocked(exc):
+                raise
+            return {}  # it runs, at a dialog: the session id is confirmed below
 
     result: dict | None = None
     failure = ""
+    if kind == "claude":
+        watch_account_dialog(pane)
     try:
         result = start(name)
     except SleeperError as exc:
@@ -3655,7 +3695,7 @@ def reply_target(ref: str, me: str | None) -> str:
         raise SleeperError(f"no message {ref} on this machine to reply to; name the target")
     if rec.get("kind") == OWNER_ANSWER:
         raise SleeperError(f"msg {ref} is the owner's answer to an ask; answer the owner in your own session")
-    if not me or rec.get("to") != me:
+    if not me or not continues(me, rec.get("to")):
         raise SleeperError(f"msg {ref} was not sent to you; name the target")
     sender = str(rec.get("from") or "")
     machine, _, name = sender.rpartition("/")
@@ -3752,6 +3792,8 @@ def type_mail(pane: str, uuid: str, name: str) -> tuple[list[str], str | None]:
             break
         # a pending `close --self` is cancelled by what is typed in now, and the text says so. The text
         # is ready before the checks: nothing (envelope reads the config) runs after the last look
+        for old in unfinished_carries(uuid):  # filed under the original: it must be seen (and cancelled) here
+            carry_self_close(old, uuid)
         closing = read_self_closes().get(uuid)
         text = "\n\n".join(texts) + (f"\n\n{SELF_CLOSE_CANCELLED}" if closing else "")
         if kind == "opencode":
@@ -3862,6 +3904,8 @@ def resolve_target(target: str, agents: list[dict], journal: dict,
                            "name the pane id instead")
     if hits:
         return "asleep", hits[0][1], hits[0][0]
+    if valid_session_id(target) and carried_to(target) != target:  # an old id a copy continues
+        return resolve_target(carried_to(target), agents, journal)
     if by_tab:
         # presence names an unnamed session by its place (`mbp › ao › moshi`, name `-`): its tab label
         # is all a sender or AP_REPORT_TO has (macmini-prd-muc-02/efficiency msg 915eab7f, 2026-11-18:
@@ -5171,7 +5215,7 @@ def settle_spawn_prompts(now: float | None = None) -> None:
                 drop_spawn_prompt(name, prompt["id"], f"{pane} reported no session id within "
                                                       f"{SPAWN_RECORD_GRACE_SECONDS // 60} minutes")
             continue
-        if rec.get("resumed") and uuid != rec["resumed"]:
+        if rec.get("resumed") and not continues(uuid, rec["resumed"]):
             # claude started another (empty) session: the work belongs to the requested one (spawn_started)
             with contextlib.suppress(SleeperError):
                 close_tab_or_pane(row["pane_id"], row.get("tab_id") or rec.get("tab"))
@@ -5336,6 +5380,9 @@ def spawn_started(args: argparse.Namespace, cwd: Path, body: str, extra: list[st
         print(f"spawn: {lost}; tab {tab} closed", file=sys.stderr)
         return 1
     started_at = time.time()
+    resumed = spawn_resume_id(extra) if args.kind == "claude" else None
+    if resumed:
+        watch_account_dialog(pane)
     try:
         # agent_pane_busy is a refusal before anything is typed: a fresh shell still busy with its
         # startup (prompt hooks, a slow `git status` in a big checkout) answers it for a moment, and
@@ -5346,6 +5393,9 @@ def spawn_started(args: argparse.Namespace, cwd: Path, body: str, extra: list[st
                                 "--timeout", str(SPAWN_READY_MS), "--", *argv, timeout=SPAWN_READY_MS / 1000 + 30)
                 break
             except SleeperError as exc:
+                if resumed and started_blocked(exc) and past_account_dialog(pane):
+                    started = {}
+                    break
                 if getattr(exc, "code", None) != "agent_pane_busy" or attempt == SPAWN_BUSY_RETRIES:
                     raise
                 time.sleep(SPAWN_BUSY_PAUSE_SECONDS)
@@ -5371,8 +5421,7 @@ def spawn_started(args: argparse.Namespace, cwd: Path, body: str, extra: list[st
         uuid = (info.get("agent_session") or {}).get("value")
         if not info.get("agent"):
             break  # no agent there any more (or no answer): the `agent list` check below decides
-    resumed = spawn_resume_id(extra) if args.kind == "claude" else None
-    if resumed and valid_session_id(uuid) and uuid != resumed:
+    if resumed and valid_session_id(uuid) and not continues(str(uuid), resumed):
         # claude started another (empty) session: the work belongs to the requested one, so nothing is typed
         with contextlib.suppress(SleeperError):
             close_tab_or_pane(pane, tab)
@@ -5380,6 +5429,13 @@ def spawn_started(args: argparse.Namespace, cwd: Path, body: str, extra: list[st
         print(f"spawn: {args.name} was to resume session {resumed[:8]} but runs {str(uuid)[:8]}; nothing typed, "
               f"tab {tab} closed", file=sys.stderr)
         return 1
+    if resumed and valid_session_id(uuid):
+        # the helper may have carried the pane to its copy meanwhile: ask the pane, not carried.json (an
+        # original that is reopened on purpose has a copy too)
+        info = herdr("pane", "get", pane, check=False).get("pane") or {}
+        shown = (info.get("agent_session") or {}).get("value")
+        if valid_session_id(shown) and continues(str(shown), resumed):
+            uuid = shown
     from_pane = caller_pane()
     rec = {"pane": pane, "tab": tab, "workspace": made["tab"].get("workspace_id"), "kind": args.kind,
            "cwd": str(cwd), "by": sender, "from_pane": from_pane, "uuid": uuid if valid_session_id(uuid) else None,
@@ -11204,7 +11260,7 @@ def envelope_kind(m: re.Match, session: str | None) -> str | None:
     if m.group("peer"):
         return "relay"   # ao herdr-relay.py's mini → MacBook envelope: no archive here to check
     rec = archived(m.group("answer") or m.group("id"))
-    if not rec or not session or rec.get("to") != session:
+    if not rec or not session or not continues(session, rec.get("to")):
         return None
     if m.group("answer"):
         return "ask-answer" if rec.get("kind") == OWNER_ANSWER else None
@@ -11851,6 +11907,10 @@ def flush_mail(agents: list[dict], now: float | None = None) -> None:
         settle_spawn_prompts(now)
     except Exception as exc:  # a spawn's first prompt must not cost the queued mail its flush
         say(f"spawn prompts: {type(exc).__name__}: {exc}; next tick retries")
+    try:
+        carry_mail()
+    except Exception as exc:
+        say(f"mail of copied sessions: {type(exc).__name__}: {exc}; next tick retries")
     boxes: list[Path] = []
     with contextlib.suppress(OSError):
         boxes = [d for d in MAILBOX.iterdir() if d.is_dir() and valid_session_id(d.name)]
@@ -12905,9 +12965,13 @@ def tend_dialogs(agents: list[dict], config: dict, now: float) -> dict | None:
             continue
         pane, seq = agent["pane_id"], agent.get("state_change_seq")
         seen = DIALOG_SEEN.get(pane)
-        if seen and seen["seq"] == seq and seen["kind"] is None:
-            continue  # this state was read already and showed no dialog
-        dialog, selected = match_dialog(herdr_screen(pane))
+        if seen and seen["seq"] == seq and seen["kind"] is None and now - seen["first"] > ACCOUNT_REREAD_SECONDS:
+            continue  # this state was read already and showed no dialog, also once the session was up
+        screen = herdr_screen(pane)
+        if account_dialog(screen):
+            tend_account_dialog(agent, seen, config, now)
+            continue
+        dialog, selected = match_dialog(screen)
         kind = dialog.kind if dialog else None
         if not seen or seen["seq"] != seq or seen["kind"] != kind:
             DIALOG_SEEN[pane] = {"seq": seq, "kind": kind, "first": now}
@@ -12936,6 +13000,509 @@ def tend_dialogs(agents: list[dict], config: dict, now: float) -> dict | None:
     if restarting is None:
         restarting = remind_limited(agents, config, now)
     return restarting
+
+# ------------------------------------------- "This session belongs to another account" (v0.1.87)
+#
+# Claude Code records the account that started a session. Resumed on the other subscription slot it
+# asks what to do, with the cursor on Exit, and then asks again whether to share the history, with the
+# cursor on Go Back (2.1.350 on; the owner, 2026-12-19: "this is new we need commands to address
+# this"). Herdr calls that pane idle or blocked; mail waits, and a restart refuses it as a draft. Both
+# slots are the owner's, so the answer is "Copy to <the slot's own email>" and "Continue": never Exit,
+# never Change login, never the standing "don't ask again". Every key is followed by a fresh read, and
+# Enter goes only onto a row whose text names the expected email.
+#
+# The copy is a NEW session id, and Claude Code fires no SessionStart for it: Herdr keeps reporting
+# the old id until the next compaction, /clear or resume. Slept before that, the pane would be resumed
+# on the old transcript, without anything said since the copy. So the watcher compares each claude
+# pane with Claude Code's own registry (<config dir>/sessions/<pid>.json), and where the running
+# session is a copy of the reported one (its transcript's `forkedFrom`) it gives Herdr the new id and
+# carries over what hangs on the old one: queued mail, open asks, the slot pin, limit records.
+# Insomnia claims and spawn records already follow a pane (as after /clear). sleep_agent refuses a
+# pane whose copy has not been carried yet.
+
+ACCOUNT_CHOICE, ACCOUNT_CONFIRM = 1, 2
+ACCOUNT_TITLE = "This session belongs to another account"
+ACCOUNT_EXIT, ACCOUNT_LOGIN, ACCOUNT_KEEP = "Exit Claude Code", "Change login", "Continue, and don't ask again"
+COPY_TITLE = re.compile(r"Copy this session to (\S+@\S+)\? ")
+COPY_SHARES = "shares its history"
+LOGGED_IN_AS = re.compile(r"\bLogged in as (\S+@\S+)(?:\s|$)")
+ACCOUNT_FOOTER = re.compile(r"enter to confirm · esc to (?:exit|cancel)", re.IGNORECASE)
+ACCOUNT_TAIL_LINES = 30                # both dialogs, wrapped in a narrow pane
+ACCOUNT_KEYS_MAX = 8                   # arrow keys in one answer
+ACCOUNT_ANSWER_SECONDS = 25            # both steps, and the composer back
+ACCOUNT_WAIT_SECONDS = 90              # how long the helper of a wake looks for the dialog
+ACCOUNT_ADOPT_SECONDS = 60             # ... and then for the lock and the settled journal row
+ACCOUNT_REREAD_SECONDS = 600           # a pane read as "no dialog" is read again this long: it may still be starting
+CARRIED_KEEP_SECONDS = 30 * 86400
+ACCOUNT_SPAWN_SECONDS = 30             # how long `spawn … --resume` waits for the dialog to be answered
+COPY_CHAIN_MAX = 50                    # copies of copies followed back to the reported session
+FORK_HEAD_BYTES = 8_000_000            # where a copy's `forkedFrom` records are looked for
+DEFAULT_CLAUDE_JSON = Path.home() / ".claude.json"   # slot a's; slot x: ACCOUNTS_DIR/x/.claude.json
+CARRY_FAILED: dict[str, str] = {}      # pane -> why its copy could not be carried (one event per reason)
+
+
+class AccountDialog(NamedTuple):
+    step: int                # ACCOUNT_CHOICE or ACCOUNT_CONFIRM
+    email: str               # the account the copy would go to
+    rows: tuple[str, ...]    # the option rows, top to bottom
+    at: int                  # the row the cursor is on
+    target: int              # the row to take
+
+
+def account_dialog(screen: str | None) -> AccountDialog | None:
+    """The live account dialog on screen, or None. Live: its footer is the last text (only a rule may
+    follow), the cursor sits on one of its own option rows, and the emails it names agree. The same
+    words quoted in a transcript have a composer below them and never match."""
+    if screen is None:
+        return None
+    lines = [ln.strip() for ln in (strip_ansi(raw) for raw in screen.splitlines()) if ln.strip()][-ACCOUNT_TAIL_LINES:]
+    while lines and is_box_top(lines[-1]):  # plain, or with the session's name in it
+        lines.pop()
+    if not lines or not ACCOUNT_FOOTER.fullmatch(lines[-1]):
+        return None
+    start = next((i for i in range(len(lines) - 1, -1, -1)
+                  if lines[i].startswith(("This session belongs", "Copy this session to"))), None)
+    if start is None:
+        return None
+    body = lines[start:-1]
+    text = " ".join(" ".join(body).split()) + " "
+    cursor = [i for i, ln in enumerate(body) if ln.startswith(PROMPT_GLYPHS)]
+    if len(cursor) != 1:
+        return None
+    bare = [ln.lstrip("".join(PROMPT_GLYPHS)).strip() for ln in body]
+    if text.startswith(ACCOUNT_TITLE + " "):
+        m = LOGGED_IN_AS.search(text)
+        if m is None:
+            return None
+        step, email = ACCOUNT_CHOICE, m.group(1)
+        copy = f"Copy to {email}"
+        is_row = [b in (ACCOUNT_EXIT, ACCOUNT_LOGIN) or (b + " ").startswith((copy + " ", ACCOUNT_KEEP + " "))
+                  for b in bare]
+        rows = [i for i, hit in enumerate(is_row) if hit]
+        want = [n for n, i in enumerate(rows) if (bare[i] + " ").startswith(copy + " ")]
+    else:
+        m = COPY_TITLE.match(text)
+        if m is None or COPY_SHARES not in text:
+            return None
+        step, email = ACCOUNT_CONFIRM, m.group(1)
+        rows = [i for i, b in enumerate(bare) if b in ("Continue", "Go Back")]
+        want = [n for n, i in enumerate(rows) if bare[i] == "Continue"]
+        if len(rows) != 2:
+            return None
+    if len(want) != 1 or cursor[0] not in rows:
+        return None
+    return AccountDialog(step, email, tuple(bare[i] for i in rows), rows.index(cursor[0]), want[0])
+
+
+def slot_email(slot: str) -> str | None:
+    """The account a slot is signed in to, from its .claude.json (claude-account reads the same field)."""
+    path = DEFAULT_CLAUDE_JSON if slot == "a" else ACCOUNTS_DIR / slot / ".claude.json"
+    try:
+        acct = json.loads(path.read_text()).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return None
+    email = acct.get("emailAddress") if isinstance(acct, dict) else None
+    return email if isinstance(email, str) and "@" in email else None
+
+
+def account_answer_for(pane: str, uuid: object) -> tuple[str | None, str]:
+    """(the email a copy in this pane may go to, "") or (None, why none may): only the account of the
+    slot the pane's claude runs on, and for a pinned session only its pin."""
+    if active_account() is None:
+        return None, "claude-account's launcher is not installed here"
+    present, _argv, pid = agent_process(pane, "claude")
+    slot = session_account(pid) if present is True else None
+    if slot is None:
+        return None, "cannot tell which slot the pane's claude runs on"
+    if slot == "explicit":
+        return None, "its CLAUDE_CONFIG_DIR was set by hand"
+    pin = pinned_slot(uuid)
+    if pin and pin != slot:
+        return None, f"the session is pinned to slot {pin} and runs on slot {slot}"
+    email = slot_email(slot)
+    return (email, "") if email else (None, f"slot {slot}'s account is unknown (no oauthAccount in its .claude.json)")
+
+
+def answer_account_dialog(pane: str, email: str) -> tuple[str, str]:
+    """Answer both steps: ("copied", …), ("none", no such dialog), ("busy", someone else of ours is at
+    it), ("refused", another account), or ("stuck", why). Enter goes onto a step's target row once and nowhere else."""
+    with flocked(STATE_DIR / "account-dialog.lock", wait=False) as got:
+        if not got:
+            return "busy", "another answer is under way"
+        entered: set[int] = set()
+        keys, seen = 0, False
+        deadline = time.monotonic() + ACCOUNT_ANSWER_SECONDS
+        while time.monotonic() < deadline:
+            screen = herdr_screen(pane)
+            dialog = account_dialog(screen)
+            if dialog is None:
+                if ACCOUNT_CONFIRM in entered and composer_state(screen)[0] != "unknown":
+                    return "copied", f"copied to {email}"
+                if not seen:
+                    return "none", "no account dialog on screen"
+            else:
+                seen = True
+                if dialog.email.casefold() != email.casefold():
+                    return "refused", "the dialog names another account than the slot's"
+                if dialog.step not in entered:  # an answered step may linger: never a second Enter
+                    if dialog.at == dialog.target:
+                        herdr("pane", "send-keys", pane, "enter", check=False)
+                        entered.add(dialog.step)
+                    elif keys >= ACCOUNT_KEYS_MAX:
+                        return "stuck", "the cursor does not reach the copy option"
+                    else:
+                        herdr("pane", "send-keys", pane, "down" if dialog.at < dialog.target else "up", check=False)
+                        keys += 1
+            time.sleep(0.4)
+    return "stuck", f"the dialog did not finish within {ACCOUNT_ANSWER_SECONDS}s"
+
+
+def tend_account_dialog(agent: dict, seen: dict | None, config: dict, now: float) -> None:
+    """tend_dialogs' part for this dialog: at the first sighting, in a focused pane at a later one
+    (someone may be answering it). A refusal is reported once per state."""
+    pane, seq = agent["pane_id"], agent.get("state_change_seq")
+    uuid, name = (agent.get("agent_session") or {}).get("value"), agent.get("name")
+    if not seen or seen["seq"] != seq or not str(seen["kind"]).startswith("account"):
+        seen = DIALOG_SEEN[pane] = {"seq": seq, "kind": "account", "first": now}
+    if seen["kind"] == "account-refused":
+        return
+    if agent.get("focused") is not False and now - seen["first"] < DIALOG_ACT_SECONDS:
+        return
+    if config["dry_run"]:
+        note_skip(pane, "would answer the account dialog (dry run)")
+        return
+    email, why = account_answer_for(pane, uuid)
+    outcome, why = answer_account_dialog(pane, email) if email else ("refused", why)
+    if outcome == "copied":
+        DIALOG_SEEN.pop(pane, None)
+        event("dialog-answered", pane=pane, name=name, uuid=uuid, kind="account", choice="copy")
+        say(f"answered the account dialog in {pane} ({name or '-'}): {why}")
+    elif outcome not in ("none", "busy"):
+        seen["kind"] = "account-refused"
+        event("unknown-dialog", pane=pane, name=name, why=f"account: {why}")
+
+
+def watch_account_dialog(pane: str) -> None:
+    """Started right before a claude session is resumed in the pane: a detached helper looks for the
+    dialog and answers it, without waiting for the watcher's tick. It detaches itself (two parents
+    away), so neither the watcher nor the claude a stub becomes keeps a dead child. Best effort."""
+    if active_account() is None:
+        return
+    try:
+        config, _src = load_config()
+        if not config["answer_dialogs"] or config["dry_run"]:
+            return
+        # the stub got its state dir on its command line: hand the helper that one, not this env's
+        named = STATE_DIR.parent.name == "sessions"
+        env = {**os.environ, "HERDR_PLUGIN_STATE_DIR": str(STATE_DIR.parent.parent if named else STATE_DIR),
+               "HERDR_SESSION": STATE_DIR.name if named else "default"}
+        subprocess.run([sys.executable, str(SELF), "answer-account-dialog", pane, "--wait", str(ACCOUNT_WAIT_SECONDS),
+                        "--detach"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       start_new_session=True, env=env, timeout=10, check=False)
+    except Exception as exc:  # noqa: BLE001 - the watcher's tick answers it too; a wake never fails over this
+        say(f"account dialog helper for {pane}: {type(exc).__name__}: {exc}")
+
+
+def cmd_answer_account_dialog(args: argparse.Namespace) -> int:
+    """`answer-account-dialog PANE`: answer Claude's account dialog in one pane now (both steps), then
+    carry the session over. 0 answered (or nothing to do with --wait), 1 refused or stuck, 2 no such pane."""
+    if args.detach and os.fork():
+        return 0
+    deadline = time.monotonic() + max(0, args.wait)
+    empty = 0
+    while True:
+        agent = next((a for a in list_agents() if a.get("agent") == "claude"
+                      and args.target in (a["pane_id"], a.get("name"))), None)
+        if agent is not None and account_dialog(herdr_screen(agent["pane_id"])) is not None:
+            break
+        if time.monotonic() >= deadline:
+            if args.wait:
+                return 0
+            print(f"no claude agent in {args.target!r}" if agent is None else
+                  f"{args.target}: no account dialog on screen; no key pressed", file=sys.stderr)
+            return 2 if agent is None else 1
+        empty = empty + 1 if agent and composer_state(herdr_screen(agent["pane_id"]))[0] == "empty" else 0
+        if empty >= 3:  # it came up without the dialog
+            return 0
+        time.sleep(1)
+    pane = agent["pane_id"]
+    uuid = (agent.get("agent_session") or {}).get("value")
+    email, why = account_answer_for(pane, uuid)
+    outcome, why = answer_account_dialog(pane, email) if email else ("refused", why)
+    if outcome != "copied":
+        if outcome not in ("none", "busy"):
+            event("unknown-dialog", pane=pane, name=agent.get("name"), why=f"account: {why}")
+        print(f"{pane}: {outcome}: {why}", file=sys.stderr)
+        return 1
+    event("dialog-answered", pane=pane, name=agent.get("name"), uuid=uuid, kind="account", choice="copy")
+    say(f"answered the account dialog in {pane} ({agent.get('name') or '-'}): {why}")
+    deadline = time.monotonic() + ACCOUNT_ADOPT_SECONDS
+    new = None
+    while new is None and time.monotonic() < deadline:
+        time.sleep(1)
+        with locked():
+            new = next((n for p, n in adopt_copied_sessions(list_agents()) if p == pane), None)
+        if new is None:  # the watcher may have been first
+            row = next((a for a in list_agents() if a["pane_id"] == pane), None) or {}
+            got = (row.get("agent_session") or {}).get("value")
+            new = got if got != uuid and valid_session_id(got) else None
+    print(f"{pane}: {why}" + (f"; session {uuid} continues as {new}" if new else
+                              "; the new session id is not settled yet, the watcher carries it over"))
+    return 0
+
+
+def session_registry() -> dict[int, dict]:
+    """pid -> Claude Code's own record of the session that process runs now (sessions/<pid>.json of
+    every config dir), interactive sessions only; the newest file when two dirs name one pid."""
+    out: dict[int, dict] = {}
+    for base in dict.fromkeys([TRANSCRIPTS.parent, *ACCOUNT_CONFIG_DIRS]):
+        for path in (base / "sessions").glob("*.json"):
+            try:
+                rec, mtime = json.loads(path.read_text()), path.stat().st_mtime
+            except (OSError, ValueError):
+                continue
+            if (isinstance(rec, dict) and isinstance(rec.get("pid"), int) and valid_session_id(rec.get("sessionId"))
+                    and rec.get("kind") == "interactive" and mtime >= out.get(rec["pid"], {}).get("mtime", 0)):
+                out[rec["pid"]] = {"session": rec["sessionId"], "mtime": mtime}
+    return out
+
+
+def pid_runs(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def copied_from(uuid: str) -> str | None:
+    """The session a transcript was copied from: the `forkedFrom` every record of one copy carries
+    (always the direct parent, also in a copy of a copy)."""
+    path = transcript_for(uuid)
+    if path is None:
+        return None
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(FORK_HEAD_BYTES)
+    except OSError:
+        return None
+    for line in head.splitlines():
+        if b'"forkedFrom"' in line:
+            src = (_json_record(line) or {}).get("forkedFrom")
+            if isinstance(src, dict) and valid_session_id(src.get("sessionId")):
+                return str(src["sessionId"])
+    return None
+
+
+def is_copy_of(uuid: str, old: str) -> bool:
+    """Whether uuid is a copy of old, directly or through copies Herdr never heard of either."""
+    seen = {uuid}
+    parent = copied_from(uuid)
+    while parent is not None and parent != old and parent not in seen and len(seen) < COPY_CHAIN_MAX:
+        seen.add(parent)
+        parent = copied_from(parent)
+    return parent == old
+
+
+def continues(uuid: str, addressee: object) -> bool:
+    """Whether a message filed for `addressee` was meant for this session: it is that one, or its copy
+    (also one Herdr has not heard of yet)."""
+    if uuid == addressee:
+        return True
+    if not valid_session_id(addressee):
+        return False
+    return carried_to(str(addressee)) == uuid or is_copy_of(uuid, str(addressee))
+
+
+def copy_running(pid: object, uuid: object, registry: dict[int, dict] | None = None) -> str | None:
+    """The session id this claude process really runs when that is a copy of uuid, else None. The
+    registry file must be younger than the process (a reused pid leaves an old one behind)."""
+    if not isinstance(pid, int) or not valid_session_id(uuid):
+        return None
+    rec = (session_registry() if registry is None else registry).get(pid)
+    if rec is None or rec["session"] == uuid:
+        return None
+    start = process_start(pid)
+    if start is None or rec["mtime"] < start - 2 or not is_copy_of(rec["session"], str(uuid)):
+        return None
+    return rec["session"]
+
+
+def not_carried(pid: object, uuid: object) -> str | None:
+    """Why this claude must not sleep or restart yet, else None: it runs a copy Herdr does not know, or
+    the copy's records (its slot pin) are still filed under the original, unless that one was reopened."""
+    copy = copy_running(pid, uuid)
+    if copy:
+        return COPY_NOT_CARRIED.format(copy=copy)
+    return next((CARRY_UNFINISHED.format(old=old) for old in unfinished_carries(uuid)), None)
+
+
+def unfinished_carries(uuid: object) -> list[str]:
+    """The originals whose records still have to move to this copy; not one that runs or sleeps itself."""
+    return [old for old, rec in read_carried().items()
+            if rec.get("done") is False and carried_to(old) == uuid and session_state(old) is None]
+
+
+def read_carried() -> dict[str, dict]:
+    try:
+        data = read_json(CARRIED)
+    except SleeperError:
+        return {}
+    return {k: v for k, v in data.items() if valid_session_id(k) and isinstance(v, dict)
+            and valid_session_id(v.get("to")) and _number(v.get("at"))}
+
+
+def carried_to(uuid: str, carried: dict[str, dict] | None = None) -> str:
+    """The session id uuid continues as (through every later copy), itself when it was never copied."""
+    carried = read_carried() if carried is None else carried
+    seen = {uuid}
+    while uuid in carried and carried[uuid]["to"] not in seen:
+        uuid = carried[uuid]["to"]
+        seen.add(uuid)
+    return uuid
+
+
+def adopt_copied_sessions(agents: list[dict]) -> list[tuple[str, str]]:
+    """Give every claude pane that runs a copy of the session Herdr reports its real id, and carry the
+    old id's state over. Caller holds the lock. Returns [(pane, new id)]; `agents` is updated."""
+    registry = session_registry()
+    known = {rec["session"] for pid, rec in registry.items() if pid_runs(pid)}
+    done: list[tuple[str, str]] = []
+    journal: dict | None = None
+    for agent in agents:
+        pane, old = agent["pane_id"], (agent.get("agent_session") or {}).get("value")
+        if agent.get("agent") != "claude" or not valid_session_id(old):
+            continue
+        if old in known:  # a process runs it under this id: nothing to ask Herdr for
+            continue
+        _present, _argv, pid = agent_process(pane, "claude")
+        new = copy_running(pid, old, registry)
+        if new is None:
+            continue
+        journal = read_json(JOURNAL) if journal is None else journal
+        if pane in journal or any(valid_entry(e) and e["uuid"] in (old, new) for e in journal.values()):
+            continue  # a wake is still settling under the old id: reconcile first
+        if any((a.get("agent_session") or {}).get("value") == new for a in agents if a["pane_id"] != pane):
+            continue
+        carried = {k: v for k, v in read_carried().items() if time.time() - v["at"] < CARRIED_KEEP_SECONDS}
+        carried.pop(new, None)
+        carried[old] = {"to": new, "at": time.time(), "pane": pane, "done": False}
+        write_json(CARRIED, carried)  # before Herdr learns it: from then on nothing shows the mismatch
+        if not report_session(pane, new):
+            if CARRY_FAILED.get(pane) != new:
+                CARRY_FAILED[pane] = new
+                event("session-carry-failed", pane=pane, name=agent.get("name"), old=old, uuid=new,
+                      reason="Herdr did not take the new session id")
+                say(f"WARN {pane}: runs {new}, a copy of {old}, but Herdr keeps the old id; it does not sleep until then")
+            continue
+        CARRY_FAILED.pop(pane, None)
+        agent["agent_session"] = {**agent["agent_session"], "value": new}
+        settle_carried()
+        event("session-carried", pane=pane, name=agent.get("name"), old=old, uuid=new)
+        say(f"{pane} ({agent.get('name') or '-'}): session {old} was copied and continues as {new}")
+        done.append((pane, new))
+    return done
+
+
+def report_session(pane: str, uuid: str) -> bool:
+    """Tell Herdr the session a claude pane runs, as its own hook would after a resume: without
+    `resume` as the source Herdr 0.9.5 answers ok and keeps the old id. True once `pane get` shows it."""
+    path = transcript_for(uuid)
+    herdr("pane", "report-agent-session", "--source", "herdr:claude", "--agent", "claude", "--seq",
+          str(time.time_ns()), "--agent-session-id", uuid, *(["--agent-session-path", str(path)] if path else []),
+          "--session-start-source", "resume", pane, check=False)
+    for _ in range(5):
+        info = herdr("pane", "get", pane, check=False).get("pane") or {}
+        if (info.get("agent_session") or {}).get("value") == uuid:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def settle_carried() -> None:
+    """Finish every carry-over that is not marked done (under the lock; each tick, so one cut short by
+    a crash or a failed write is completed). Not while the old id still runs or sleeps under its name:
+    Herdr did not take the new one yet, or someone reopened the original."""
+    for old, rec in read_carried().items():
+        if rec.get("done") is not False or session_state(old) is not None:
+            continue
+        try:
+            carry_records(old, carried_to(old))
+        except (OSError, SleeperError) as exc:
+            if CARRY_FAILED.get(old) != str(exc):
+                CARRY_FAILED[old] = str(exc)
+                event("session-carry-failed", old=old, uuid=rec["to"], reason=str(exc))
+                say(f"WARN records of {old} not carried to {rec['to']}: {exc}; every tick retries")
+            continue
+        CARRY_FAILED.pop(old, None)
+        carried = read_carried()
+        if old in carried:
+            carried[old]["done"] = True
+            write_json(CARRIED, carried)
+        carry_mail()
+
+
+def carry_records(old: str, new: str) -> None:
+    """Re-key what is filed under the session id and has no pane to follow (under the lock; again is
+    harmless): open asks, the slot pin, the limit records, a pending close --self. Mail goes
+    separately (carry_mail: it needs the mailbox locks)."""
+    carry_self_close(old, new)
+    asks = read_asks()
+    if any(isinstance(r, dict) and r.get("uuid") == old for r in asks.values()):
+        write_json(ASKS, {k: {**r, "uuid": new} if isinstance(r, dict) and r.get("uuid") == old else r
+                          for k, r in asks.items()})
+    pin = pinned_slot(old)
+    if pin and pinned_slot(new) is None:
+        os.rename(ACCOUNTS_DIR / "pins" / old, ACCOUNTS_DIR / "pins" / new)
+        if pinned_slot(new) != pin:
+            raise SleeperError(f"the pin to slot {pin} did not move")
+    data = read_limited()
+    moved = False
+    if old in data["sessions"]:
+        data["sessions"].setdefault(new, data["sessions"].pop(old))
+        moved = True
+    for key, inc in list(data["inline"].items()):
+        if isinstance(inc, dict) and inc.get("uuid") == old:
+            data["inline"][f"{new}{key[len(old):]}" if key.startswith(old) else key] = {**data["inline"].pop(key),
+                                                                                       "uuid": new}
+            moved = True
+    if moved:
+        write_json(LIMITED, data)
+    with contextlib.suppress(DamagedState):  # record_spawned moves a damaged one aside
+        spawned = read_json(SPAWNED)
+        if any(isinstance(r, dict) and r.get("uuid") == old for r in spawned.values()):
+            write_json(SPAWNED, {k: {**r, "uuid": new} if isinstance(r, dict) and r.get("uuid") == old else r
+                                 for k, r in spawned.items()})
+
+
+def carry_self_close(old: str, new: str) -> None:
+    with self_close_lock():
+        pending = read_self_closes()
+        if old in pending:
+            pending.setdefault(new, pending.pop(old))
+            write_json(SELF_CLOSE, pending)
+
+
+def carry_mail() -> None:
+    """Move mail queued for a copied session's old id into the new one's mailbox, whenever it came in.
+    Never while the old id runs or sleeps somewhere itself (someone reopened the original), nor
+    without both mailbox locks."""
+    carried = read_carried()
+    for old in carried:
+        if not pending_mail(old):
+            continue
+        new = carried_to(old, carried)
+        if new == old or session_state(old) is not None:
+            continue
+        with mailbox_lock(old, wait=False) as got, mailbox_lock(new, wait=False) as too:
+            if not got or not too:
+                continue
+            for path in pending_mail(old):
+                os.rename(path, MAILBOX / new / path.name)
+            clear_mail_hold(old)
+        event("mail-carried", old=old, uuid=new)
 
 
 def after_limit(agent: dict, uuid: object, seq: object, config: dict, now: float) -> dict | None:
@@ -13083,6 +13650,9 @@ def restart_in_place(agent: dict, since: float | None, window: float, old: str, 
     if present is not True or replay is None or not isinstance(pid, int):
         note_skip(pane, f"restart onto {new} refused: {why or 'agent process not identified'}")
         return f"refused: {why or 'agent process not identified'}"
+    copy = not_carried(pid, uuid)
+    if copy:
+        return f"refused: {copy}"
     argv = resume_argv("claude", uuid, replay or None)
     manual = shlex.join(["claude", *(argv or [])])
     with mailbox_lock(uuid, wait=False) as free:
@@ -13106,9 +13676,15 @@ def restart_in_place(agent: dict, since: float | None, window: float, old: str, 
             failure = "the pane is not at its shell after the exit"
         got = None
         if failure is None and argv:
+            watch_account_dialog(pane)
             try:
-                result = herdr("agent", "start", name, "--kind", "claude", "--pane", pane, "--timeout",
-                               str(WAKE_TIMEOUT_MS), "--", *argv, timeout=WAKE_TIMEOUT_MS / 1000 + 30)
+                try:
+                    result = herdr("agent", "start", name, "--kind", "claude", "--pane", pane, "--timeout",
+                                   str(WAKE_TIMEOUT_MS), "--", *argv, timeout=WAKE_TIMEOUT_MS / 1000 + 30)
+                except SleeperError as exc:
+                    if not started_blocked(exc):
+                        raise
+                    result = {}
                 got = ((result.get("agent") or {}).get("agent_session") or {}).get("value")
                 for _ in range(WAKE_CONFIRM_SECONDS if got is None else 0):
                     time.sleep(1)
@@ -14794,6 +15370,11 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
     except SleeperError:
         held = set()
     with locked():
+        try:  # before anything files or resumes a session under the id Herdr reports
+            settle_carried()
+            adopt_copied_sessions(agents)
+        except Exception as exc:
+            say(f"copied sessions: {type(exc).__name__}: {exc}; next tick retries")
         try:
             merge_snapshot(agents)
         except DamagedState as exc:
@@ -15544,6 +16125,13 @@ def main(argv: list[str] | None = None) -> int:
                    ).set_defaults(fn=cmd_closed_view)
     sub.add_parser("closed-view-open", help="open the closed-session list as a popup (the plugin action)"
                    ).set_defaults(fn=cmd_closed_view_open)
+    adp = sub.add_parser("answer-account-dialog", help="answer Claude's \"This session belongs to another account\" in "
+                         "PANE (copy to the slot's own account, continue) and carry the session over; refuses any "
+                         "other screen or account")
+    adp.add_argument("target", metavar="PANE", help="pane id or agent name")
+    adp.add_argument("--wait", type=int, default=0, metavar="SECONDS", help="look this long for the dialog (internal)")
+    adp.add_argument("--detach", action="store_true", help=argparse.SUPPRESS)
+    adp.set_defaults(fn=cmd_answer_account_dialog)
     srp = sub.add_parser("search", help="the running sessions (live and asleep) whose conversation mentions a word, "
                                         "on this machine and every saved machine it reaches; the owner's, not an agent's")
     srp.add_argument("term", nargs="+", help="the word or words, any case")

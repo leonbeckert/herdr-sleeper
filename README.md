@@ -1325,6 +1325,7 @@ machine and with `restart_outdated` off too (`answer_dialogs`, default on):
 | "Make auto mode your default permission mode?" | `No, keep bypass permissions` |
 | a feature tip (`Yes, try it` / `Not now`) | `Not now` |
 | the Claude in Chrome intro (`docs/en/chrome`, `Enter to confirm`) | `Enter` |
+| *v0.1.87:* "This session belongs to another account", then "Copy this session to …?" | `Copy to <the slot's own email> and continue`, then `Continue` (see the next section) |
 
 - Only the bottom 20 lines count, and the last line with the `❯` glyph must be
   one of the dialog's options, so the same words quoted in a transcript above
@@ -1374,6 +1375,43 @@ machine and with `restart_outdated` off too (`answer_dialogs`, default on):
   (e.g. `mbp/dev-mini-setup`) gets one line per slot and reset, once per reset
   window. Events: `dialog-answered`, `limit-wait`, `limit-continue`,
   `limit-all-used-up`, `unknown-dialog`.
+
+### "This session belongs to another account" (*v0.1.87*, B-623)
+
+Claude Code (2.1.350 on) records which account started a session. Resumed on
+the other subscription slot it stops at a menu with the cursor on `Exit Claude
+Code`, then at a confirmation with the cursor on `Go Back`. Herdr calls such a
+pane `idle` or `blocked`; mail to it waits and a restart refuses it as a draft.
+
+- **Answered by itself:** every resume (wake, restart, the pane's stub) starts
+  a detached helper that looks for the dialog for up to 90 s and answers it.
+  The watcher's tick answers what the helper missed: at once, in a focused
+  pane on a later tick (20 s). Off with `answer_dialogs = false`.
+- **By hand:** `herdr-sleeper answer-account-dialog <pane or name>` answers
+  both steps and carries the session over. Exit 0 done, 1 refused (another
+  screen or account; no key pressed) or stuck, 2 no such claude pane.
+- **What it picks:** `Copy to <email> and continue`, then `Continue`, only
+  where the dialog names the account the pane's slot is signed in to
+  (`oauthAccount.emailAddress` in the slot's `.claude.json`), and for a pinned
+  session only on its pin. Never Exit, Change login, or the standing
+  `Continue, and don't ask again`. The screen is read again before every key,
+  and Enter is sent once per step, only onto the matching row.
+- **A copy is a new session id,** and Claude Code fires no SessionStart for it:
+  Herdr keeps reporting the old id until the next compaction, `/clear` or
+  resume. A pane slept before that would wake on the old transcript, without
+  anything said since the copy. So each tick compares the claude panes with
+  Claude Code's registry (`<config dir>/sessions/<pid>.json`); where the
+  running session is a copy of the reported one (`forkedFrom` in its
+  transcript) the watcher reports the new id to Herdr and moves open asks, the
+  slot pin, limit records, a pending `close --self` and queued mail along
+  (finished on a later tick if it was cut short). That also repairs a dialog
+  somebody answered by hand, and a `/branch`. `carried.json` keeps old -> new
+  for 30 days: mail to the old id still arrives. Until a copy is carried over,
+  the pane does not sleep and is not restarted.
+- The original transcript stays on disk; every switch to the other slot leaves
+  one more copy.
+- Events: `dialog-answered` (`kind` `account`), `unknown-dialog` (`why` starts
+  with `account:`), `session-carried`, `session-carry-failed`, `mail-carried`.
 
 ### The weekly limit as a transcript line (*v0.1.73*, B-493)
 
