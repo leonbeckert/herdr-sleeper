@@ -14276,3 +14276,38 @@ def test_an_owed_name_survives_the_tick_that_adopted_the_copy(fake: FakeHerdr, t
     sleeper.settle_owed_names(cached, time.time())                               # it is listed by now
     monkeypatch.setattr(sleeper, "live_agent", real)
     assert ("agent", "rename", "w1:p1", "a") in fake.calls and not sleeper.read_json(sleeper.NAMES_OWED)
+
+
+@pytest.mark.parametrize("pinned", [None, "a", "b"])
+def test_a_session_limited_on_the_other_slot_goes_on_there_after_its_early_reset(
+        fake: FakeHerdr, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned: str | None) -> None:
+    """mini2 automation, 2026-12-20..22: limited on a, b active with room, the move onto b refused (an open
+    panel hid the composer), and the reset note never came although a read 1 % for a day."""
+    now = 1_000_000.0
+    week = now + 6 * 86400
+    usage = {"a": {"seven_day": {"used_percentage": 100, "resets_at": week}, "seen_at": now - 30},
+             "b": {"seven_day": {"used_percentage": 0, "resets_at": week}, "seen_at": now - 30}}
+    limit_setup(fake, tmp_path, monkeypatch, LIMIT_MENU_2_1_306, active="b", usage=usage)
+    if pinned:
+        pin(UUID, pinned)
+    moves: list[str] = []
+    monkeypatch.setattr(sleeper, "restart_agent", lambda agent, *a, **k: (moves.append(a[2]) or "refused: busy", None))
+    clock = {"t": now}
+    monkeypatch.setattr(sleeper.time, "time", lambda: clock["t"])
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    clock["t"] += 60
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert sleeper.read_limited()["levels"]["a"]["used"] == 100
+    clock["t"] += 3600
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    assert bool(moves) == (pinned != "a") and mailbox_bodies(fake) == []  # a is full: it may only move
+    tried = len(moves)
+    clock["t"] += 3600                                                   # the owner's free reset of a
+    usage["a"] = {"seven_day": {"used_percentage": 1, "resets_at": week}, "seen_at": clock["t"] - 10}
+    (sleeper.ACCOUNTS_DIR / "usage.json").write_text(json.dumps(usage))
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    if pinned == "b":                                                    # pinned elsewhere: onto its pin, as before
+        assert len(moves) == tried + 1 and mailbox_bodies(fake) == []
+        return
+    assert len(moves) == tried and sleeper.RESET_NOTE.format(slot="a") in "".join(mailbox_bodies(fake))
+    assert sleeper.read_limited()["hits"] == {} and "early reset" in sleeper.EVENTS.read_text()
