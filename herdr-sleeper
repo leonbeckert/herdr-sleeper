@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.89"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.90"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -11642,6 +11642,8 @@ def record_turn_end(payload: dict) -> str | None:
         "v": TURN_SCHEMA, "at": dt.datetime.now().isoformat(timespec="seconds"), "session": uuid, "name": name,
         "pane": pane, "origin": origin, "chain": chain, "turn_s": int(time.time() - started) if started else None,
         "stop_hook_active": bool(payload.get("stop_hook_active"))}
+    slot = os.environ.get("CLAUDE_ACCOUNT_SLOT") or ""
+    row["slot"] = slot if ACCOUNT_SLOT.fullmatch(slot) else None  # the launcher's slot: a turn that worked (B-632)
     row["waits"], row["waits_rule"] = waits_rule(reply) if isinstance(reply, str) else ("unknown", None)
     row["open_asks"], row["covering_asks"], row["asks_opened"] = open_asks_quiet(
         uuid, name, pane, terminal, started, reply if isinstance(reply, str) else "")
@@ -15160,6 +15162,145 @@ def error_fields(rec: dict | None) -> dict:
             if isinstance(rec.get(k), (str, int)) and len(str(rec[k])) <= 64}
 
 
+# -------------------------------------------------- B-632: a slot whose login the API refuses tells someone
+
+AUTH_REFUSED_FILE = "refused.json"      # in ACCOUNTS_DIR, read by `claude-account status` too
+AUTH_REFUSED_MAX_AGE_SECONDS = 6 * 3600  # an older error (a pane idle since an incident) opens none
+AUTH_REFUSED_TAIL_BYTES = 256 * 1024     # of turn-ends.jsonl, read while an incident is open
+AUTH_SEEN: set[str] = set()              # uuid:error record already looked at (watcher memory)
+
+
+def auth_refused_path() -> Path:
+    return ACCOUNTS_DIR / AUTH_REFUSED_FILE
+
+
+def read_auth_refused() -> dict:
+    """{"slots": {slot: {first, last, sessions: {uuid: name}}}, "recovered": {slot: at}}."""
+    try:
+        data = read_json(auth_refused_path())
+    except SleeperError:
+        data = {}
+    for key in ("slots", "recovered"):
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+    return data
+
+
+def note_auth_refused(agent: dict, stall: Stall, config: dict, now: float) -> None:
+    """An idle claude pane's turn ended on authentication_failed (not Cloudflare's edge 403, which
+    classify_api_error calls "edge"): the login of the slot its claude runs on is refused. The first
+    such error of a slot opens an incident and tells the monitor once, so the owner gets the to-do
+    `claude-account login <slot>` (2026-12-11..15: four days of lost turns on macmini-prd-muc-02 slot a,
+    nobody told). Later errors only add their session. An error from before the slot last worked again,
+    or older than AUTH_REFUSED_MAX_AGE_SECONDS, opens nothing."""
+    uuid = str((agent.get("agent_session") or {}).get("value"))
+    key = f"{uuid}:{stall.err_id}"
+    if key in AUTH_SEEN or now - stall.at > AUTH_REFUSED_MAX_AGE_SECONDS:
+        return
+    if len(AUTH_SEEN) > 4096:
+        AUTH_SEEN.clear()
+    pane = agent["pane_id"]
+    present, _argv, pid = agent_process(pane, "claude")
+    slot = session_account(pid) if present is True else None
+    start = process_start(pid) if isinstance(pid, int) else None
+    if start is None or slot is None:  # not readable now: the next tick asks again
+        return
+    if start > stall.at + 2 or slot == "explicit":  # a later process (a wake, a move) may run on another slot
+        AUTH_SEEN.add(key)
+        event("auth-refused-unknown-slot", pane=pane, uuid=uuid, err=stall.err_id,
+              why="the process started after the error" if start > stall.at + 2 else "CLAUDE_CONFIG_DIR set by hand")
+        return
+    data = read_auth_refused()
+    if stall.at <= float(data["recovered"].get(slot) or 0):
+        AUTH_SEEN.add(key)
+        return
+    name = agent.get("name") or wake_name({"pane_id": pane})
+    rec = data["slots"].get(slot)
+    new = not isinstance(rec, dict)
+    if new:
+        rec = {"first": stall.at, "last": stall.at, "sessions": {}}
+    rec["sessions"][uuid] = name
+    rec["first"], rec["last"] = min(float(rec["first"]), stall.at), max(float(rec["last"]), stall.at)
+    data["slots"][slot] = rec
+    write_json(auth_refused_path(), data)
+    AUTH_SEEN.add(key)  # only once recorded: a failed write is tried again next tick
+    event("auth-refused", slot=slot, pane=pane, name=name, uuid=uuid, err=stall.err_id, new=new)
+    target = config["limit_monitor"]
+    if new and target and not config["dry_run"]:
+        when = dt.datetime.fromtimestamp(stall.at).strftime("%a %H:%M")
+        send_note(target, f"{this_machine()}: the API refuses Claude slot {slot}'s login (authentication_failed) "
+                          f"since {when}: {name}'s turn ended on it, and every session on slot {slot} here will fail "
+                          f"the same way. Please give the owner the to-do: on {this_machine()}, run "
+                          f"`claude-account login {slot}` (B-632). herdr-sleeper tells you when a turn on slot "
+                          f"{slot} works again.")
+
+
+def tend_auth(agents: list[dict], config: dict, now: float) -> None:
+    """Every idle claude pane whose last turn ended on authentication_failed is noted (note_auth_refused),
+    then open incidents whose slot worked again are closed (tend_auth_refused)."""
+    for agent in agents:
+        uuid = (agent.get("agent_session") or {}).get("value")
+        if agent.get("agent") != "claude" or agent.get("agent_status") not in SLEEPABLE_STATUSES \
+                or not valid_session_id(uuid):
+            continue
+        try:  # one unreadable transcript must not hide the others
+            stall = stalled_turn(str(uuid), now)
+            if stall is not None and stall.cls is None and stall.what == "authentication_failed":
+                note_auth_refused(agent, stall, config, now)
+        except Exception as exc:
+            once(f"auth-error:{agent['pane_id']}:{type(exc).__name__}", "auth-refused-error", pane=agent["pane_id"],
+                 uuid=uuid, error=type(exc).__name__)
+    tend_auth_refused(config, now)
+
+
+def turn_rows_since(since: float) -> list[dict]:
+    """turn-ends.jsonl rows written after `since` (its tail only)."""
+    try:
+        with open(TURN_ENDS, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - AUTH_REFUSED_TAIL_BYTES))
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        rec = _json_record(line)
+        at = _stamp(rec.get("at")) if rec else None
+        if rec is not None and at is not None and at > since:
+            rows.append(rec)
+    return rows
+
+
+def tend_auth_refused(config: dict, now: float) -> None:
+    """Close an open incident once a turn on its slot ended normally after its last error (the Stop
+    hook's row carries the launcher's slot; an API error ends a turn without one): told once."""
+    data = read_auth_refused()
+    if not data["slots"]:
+        return
+    changed = False
+    for slot, rec in list(data["slots"].items()):
+        if not isinstance(rec, dict):
+            data["slots"].pop(slot)
+            changed = True
+            continue
+        ok = [r for r in turn_rows_since(float(rec.get("last") or 0)) if r.get("slot") == slot]
+        if not ok:
+            continue
+        data["slots"].pop(slot)
+        data["recovered"][slot] = max(_stamp(r.get("at")) or now for r in ok)  # the turn's time, not the look's
+        changed = True
+        names = sorted({str(n) for n in (rec.get("sessions") or {}).values()})
+        event("auth-refused-over", slot=slot, by=ok[0].get("name"), sessions=names)
+        target = config["limit_monitor"]
+        if target and not config["dry_run"]:
+            send_note(target, f"{this_machine()}: Claude slot {slot} works again ({ok[0].get('name') or 'a session'}'s "
+                              f"turn ended normally). Its login to-do can close (B-632). Sessions whose turns failed "
+                              f"meanwhile: {', '.join(names) or 'none recorded'}; their next mail starts a new turn.")
+    if changed:
+        write_json(auth_refused_path(), data)
+
+
 def answer_stall(agent: dict, stall: Stall, config: dict) -> int:
     """Queue the note for one due stall after a fresh mail_refusal (a draft, a menu, another session
     in the pane, a journal row …: nothing is queued). Returns 1 when a note was queued (or would be)."""
@@ -15316,6 +15457,10 @@ def watch_tick(clocks: dict[str, dict], config: dict) -> None:
     except Exception as exc:
         say(f"spool fetch: {type(exc).__name__}: {exc}")
     agents = list_agents()
+    try:  # B-632, before sleep_tick (a pane slept this tick hides its error) and whatever auto_resume says
+        tend_auth(agents, config, time.time())
+    except Exception as exc:
+        say(f"auth refused: {type(exc).__name__}: {exc}")
     if config["mail_only"]:  # a host that never sleeps: mail and the sessions' own close wishes, nothing else
         try:  # a limit note owed before the host went mail_only (account --restart runs here too)
             with locked(timeout=2):
@@ -15497,6 +15642,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
                 tend_api_errors(agents, config, now)
             except Exception as exc:
                 say(f"auto-resume: {type(exc).__name__}: {exc}")
+
         if (config["restart_outdated"] and not STOP["requested"] and restarting is None and not moved
                 and not TICK_RESTARTS["n"]):
             try:

@@ -14311,3 +14311,116 @@ def test_a_session_limited_on_the_other_slot_goes_on_there_after_its_early_reset
         return
     assert len(moves) == tried and sleeper.RESET_NOTE.format(slot="a") in "".join(mailbox_bodies(fake))
     assert sleeper.read_limited()["hits"] == {} and "early reset" in sleeper.EVENTS.read_text()
+
+
+# ------------------------------------------------------- B-632: a slot whose login the API refuses tells the monitor
+
+def auth_failed(t: float, err: str = ERR) -> str:
+    return api_error(t, err, "2.1.322", "Not logged in · Please run /login", error="authentication_failed")
+
+
+def auth_setup(fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+               *lines: str) -> tuple[dict[str, float], list[tuple[str, str]], dict[str, Any]]:
+    clock = ar_setup(fake, state, monkeypatch, *lines)
+    accounts(tmp_path, "b", {101: "a"})
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: 999.0)
+    monkeypatch.setattr(sleeper, "AUTH_SEEN", set())
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(sleeper, "send_note", lambda target, body: notes.append((target, body)))
+    return clock, notes, dict(sleeper.DEFAULTS, limit_monitor="mbp/dev-mini-setup")
+
+
+def turn_row(t: float, slot: str | None, name: str = "automation") -> None:
+    sleeper.append_turn_row({"v": sleeper.TURN_SCHEMA, "at": sleeper.dt.datetime.fromtimestamp(t).isoformat(
+        timespec="seconds"), "session": "x", "name": name, "slot": slot})
+
+
+def test_a_refused_login_tells_the_monitor_once_and_again_when_its_slot_works(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """mini2 slot a, 2026-12-11..15: every session on it got authentication_failed for four days, nobody told."""
+    clock, notes, cfg = auth_setup(fake, state, tmp_path, monkeypatch, said(T0 - 60, "tick"), auth_failed(T0 - 30))
+    cfg["auto_resume"] = False                                               # no auto-resume: still told
+    for t in (0, 30, 60):
+        sleeper.tend_auth(fake.agents, cfg, T0 + t)
+    assert len(notes) == 1 and notes[0][0] == "mbp/dev-mini-setup"
+    assert "slot a" in notes[0][1] and "`claude-account login a`" in notes[0][1]
+    rec = sleeper.read_auth_refused()["slots"]["a"]
+    assert list(rec["sessions"]) == [UUID] and ar_prompts(fake) == []        # never auto-resumed
+    turn_row(T0 + 90, "b")                                                   # another slot's turn proves nothing
+    sleeper.tend_auth_refused(cfg, T0 + 100)
+    assert len(notes) == 1
+    turn_row(T0 + 120, "a", "efficiency")                                    # the owner logged in: a turn worked
+    sleeper.tend_auth_refused(cfg, T0 + 130)
+    assert len(notes) == 2 and "slot a works again (efficiency's" in notes[1][1] and "a" in notes[1][1]
+    data = sleeper.read_auth_refused()
+    assert data["slots"] == {} and data["recovered"]["a"] == T0 + 120     # the turn's time
+    monkeypatch.setattr(sleeper, "AUTH_SEEN", set())                         # a watcher restart: the old error
+    sleeper.tend_auth(fake.agents, cfg, T0 + 200)                           # from before the recovery opens none
+    assert len(notes) == 2 and sleeper.read_auth_refused()["slots"] == {}
+    assert [e["new"] for e in ar_events("auth-refused")] == [True]
+
+
+@pytest.mark.parametrize("case", ["edge", "old", "dry-run", "no-monitor", "later-process"])
+def test_a_refused_login_notice_is_not_sent(fake: FakeHerdr, state: Path, tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    err = {"edge": api_error(T0 - 30, ERR, "2.1.306", "Attention Required! | Cloudflare",
+                             error="authentication_failed", apiErrorStatus=403),
+           "old": auth_failed(T0 - 7 * 3600)}.get(case, auth_failed(T0 - 30))
+    clock, notes, cfg = auth_setup(fake, state, tmp_path, monkeypatch, said(T0 - 8 * 3600, "tick"), err)
+    cfg.update({"dry-run": {"dry_run": True}, "no-monitor": {"limit_monitor": ""}}.get(case, {}))
+    if case == "later-process":                                              # woken or moved since the error
+        monkeypatch.setattr(sleeper, "process_start", lambda pid: T0 - 10)
+    sleeper.tend_auth(fake.agents, cfg, T0)
+    assert notes == []
+    recorded = sleeper.read_auth_refused()["slots"]
+    assert bool(recorded) == (case in ("dry-run", "no-monitor"))          # recorded for claude-account status
+
+
+def test_a_turn_row_carries_the_launchers_slot(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    for slot, want in (("b", "b"), ("", None), ("../x", None)):
+        monkeypatch.setenv("CLAUDE_ACCOUNT_SLOT", slot)
+        turn_hook_io(monkeypatch, capsys, {"hook_event_name": "Stop", "session_id": UUID, "stop_hook_active": False,
+                                           "last_assistant_message": "Done."})
+        assert _turn_rows()[-1]["slot"] == want
+
+
+def test_the_watcher_looks_for_a_refused_login_before_it_sleeps_anyone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex-review 01a29cda: a pane slept in the same tick hides its error from every later look."""
+    order: list[str] = []
+    monkeypatch.setattr(sleeper, "tend_spool_fetch", lambda config: None)
+    monkeypatch.setattr(sleeper, "list_agents", lambda: [])
+    monkeypatch.setattr(sleeper, "tend_auth", lambda agents, config, now: order.append("auth"))
+    monkeypatch.setattr(sleeper, "sleep_tick", lambda clocks, config, agents: order.append("sleep"))
+    monkeypatch.setattr(sleeper, "flush_mail_safely", lambda agents: None)
+    monkeypatch.setattr(sleeper, "tend_self_closes", lambda *a, **k: None)
+    sleeper.watch_tick({}, dict(sleeper.DEFAULTS))
+    assert order[:2] == ["auth", "sleep"]
+
+
+def test_a_refused_login_is_looked_at_again_when_its_slot_was_not_readable(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex-review 01a29cda round 2: a transient lookup failure suppressed the error for good."""
+    clock, notes, cfg = auth_setup(fake, state, tmp_path, monkeypatch, said(T0 - 60, "tick"), auth_failed(T0 - 30))
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: None)
+    sleeper.tend_auth(fake.agents, cfg, T0)
+    assert notes == []
+    monkeypatch.setattr(sleeper, "process_start", lambda pid: 999.0)
+    sleeper.tend_auth(fake.agents, cfg, T0 + 30)
+    assert len(notes) == 1
+
+
+def test_one_unreadable_transcript_does_not_hide_a_refused_login(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock, notes, cfg = auth_setup(fake, state, tmp_path, monkeypatch, said(T0 - 60, "tick"), auth_failed(T0 - 30))
+    broken = dict(fake.agents[0], pane_id="w1:p9", agent_session={"value": "30603f77-21a6-4a16-9f2b-77a87efbc665"})
+    real = sleeper.stalled_turn
+
+    def stalled(uuid: str, now: float) -> Any:
+        if uuid.startswith("30603f77"):
+            raise PermissionError("unreadable")
+        return real(uuid, now)
+    monkeypatch.setattr(sleeper, "stalled_turn", stalled)
+    sleeper.tend_auth([broken, *fake.agents], cfg, T0)
+    assert len(notes) == 1 and ar_events("auth-refused-error")
