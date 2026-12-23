@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.91"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.92"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -12466,7 +12466,7 @@ def outdated_account(agent: dict) -> tuple[str, str] | None:
     if agent.get("agent") != "claude":
         return None
     target = target_slot((agent.get("agent_session") or {}).get("value"), active_account())
-    if target is None:
+    if target is None or slot_signed_out(target):  # a restart there ends on authentication_failed (B-638)
         return None
     present, _argv, pid = agent_process(agent["pane_id"], "claude")
     slot = session_account(pid) if present is True else None
@@ -12549,6 +12549,10 @@ def restart_agent(agent: dict, since: float | None, window: float, old: str, new
     pin = pinned_slot((agent.get("agent_session") or {}).get("value")) if what == "account" else None
     if pin and new != f"account {pin}":
         return f"refused: pinned to slot {pin}", None
+    if agent.get("agent") == "claude":   # the wake starts it on its pin or the active slot, whatever the reason
+        dest = target_slot((agent.get("agent_session") or {}).get("value"), active_account())
+        if dest and slot_signed_out(dest):   # it would end on authentication_failed (B-638)
+            return f"refused: slot {dest} is signed out here", None
     if not drop_timers:
         return _restart_agent(agent, since, window, old, new, what, config, now, None)
     uuid = (agent.get("agent_session") or {}).get("value")
@@ -12763,7 +12767,9 @@ def slot_room(slot: str, usage: dict, hits: dict, now: float, levels: dict | Non
     """Whether a slot can take work. A slot a session hit the limit on has none until the reset
     of the window that was fullest at the hit has passed (usage.json lags: its last reading may
     predate the hit), or an early reset shows. A slot never seen has room (someone switched to
-    it on purpose)."""
+    it on purpose). A slot signed out on this device has none (slot_signed_out)."""
+    if slot_signed_out(slot):
+        return False
     used, reset = usage_load(usage.get(slot), now)
     hit = hits.get(slot)
     if isinstance(hit, (int, float)):
@@ -13105,6 +13111,14 @@ def slot_email(slot: str) -> str | None:
         return None
     email = acct.get("emailAddress") if isinstance(acct, dict) else None
     return email if isinstance(email, str) and "@" in email else None
+
+
+def slot_signed_out(slot: str) -> bool:
+    """Whether this device's slot is known to be signed out: its .claude.json is there and names no account
+    (set up but never signed in, or signed out). A session restarted onto it ends on authentication_failed
+    (mini1's slot b, 2026-12-17, B-638). No file: unknown, which is not out."""
+    path = DEFAULT_CLAUDE_JSON if slot == "a" else ACCOUNTS_DIR / slot / ".claude.json"
+    return path.is_file() and slot_email(slot) is None
 
 
 def account_answer_for(pane: str, uuid: object) -> tuple[str | None, str]:
@@ -13569,17 +13583,24 @@ def note_monitor(slots: list[str], usage: dict, data: dict, config: dict, now: f
     target = config["limit_monitor"]
     lines = []
     resets = []
+    out = [s for s in slots if slot_signed_out(s)]
     for s in slots:
+        if s in out:
+            lines.append(f"slot {s}: signed out on this machine (owner: `claude-account login {s}` here)")
+            continue
         used, reset = usage_load(usage.get(s), now)
         resets.append(reset or math.inf)
         when = dt.datetime.fromtimestamp(reset).strftime("%a %H:%M") if reset else "reset unknown"
         lines.append(f"slot {s}: {'?' if used is None else f'{used:.0f} %'}, resets {when}")
-    key = f"all-used-up:{int(min(resets)) if min(resets) < math.inf else 'unknown'}"
+    first = min(resets, default=math.inf)
+    key = f"all-used-up:{int(first) if first < math.inf else 'unknown'}" + (f":out-{''.join(out)}" if out else "")
     if key in data["notes"]:
         return
     data["notes"][key] = now
     write_json(LIMITED, data)
-    body = (f"{this_machine()}: every Claude slot is at its usage limit; sessions wait at option 1. "
+    body = (f"{this_machine()}: " + ("no Claude slot can take work (at its usage limit or signed out)" if out
+                                     else "every Claude slot is at its usage limit")
+            + "; sessions wait at option 1. "
             + "; ".join(lines) + ".")
     event("limit-all-used-up", slots=lines, monitor=target or None)
     if target:

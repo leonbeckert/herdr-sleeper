@@ -5818,6 +5818,33 @@ def test_limit_menu_moves_the_session_onto_the_active_slot(fake: FakeHerdr, tmp_
     assert sleeper.read_limited()["hits"]["a"] == clock["t"]
 
 
+def test_limit_move_waits_while_the_active_slot_is_signed_out(fake: FakeHerdr, tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-638: mini1 sat active on slot b with b signed out (2026-12-17); a session moved there ends on
+    authentication_failed. Its .claude.json naming no account is no room; one naming it is."""
+    limit_setup(fake, tmp_path, monkeypatch, LIMIT_MENU_2_1_306,
+                usage={"b": {"seven_day": {"used_percentage": 20, "resets_at": 2e9}}})
+    (sleeper.ACCOUNTS_DIR / "b").mkdir(parents=True, exist_ok=True)
+    (sleeper.ACCOUNTS_DIR / "b" / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+    assert sleeper.slot_signed_out("b") and not sleeper.slot_signed_out("a")   # a: no file, unknown
+    clock = {"t": 1_000_000.0}
+    monkeypatch.setattr(sleeper.time, "time", lambda: clock["t"])
+    cfg = {**sleeper.DEFAULTS, "restart_outdated": True, "limit_monitor": "mbp/dev-mini-setup"}
+    sent: list[str] = []
+    monkeypatch.setattr(sleeper, "send_note", lambda target, body: sent.append(body))
+    for _ in range(3):
+        sleeper.watch_tick({}, cfg)                                      # the build/account restart path too
+        clock["t"] += 60
+    assert fake.signals == [] and sleeper.outdated_account(fake.agents[0]) is None   # not restarted onto b
+    assert len(sent) == 1 and "signed out" in sent[-1] and "claude-account login b" in sent[-1]
+    assert "every Claude slot is at its usage limit" not in sent[-1]
+    (sleeper.ACCOUNTS_DIR / "b" / ".claude.json").write_text("{}")
+    got = sleeper.restart_agent(fake.agents[0], None, 0.0, "2.1.1", "2.1.2", "build", cfg, clock["t"])
+    assert got == ("refused: slot b is signed out here", None) and fake.signals == []   # a build restart too
+    (sleeper.ACCOUNTS_DIR / "b" / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "b@x.org"}}))
+    assert not sleeper.slot_signed_out("b") and sleeper.outdated_account(fake.agents[0]) == ("a", "b")
+
+
 def test_limit_move_onto_a_slot_after_its_early_reset_is_recorded(fake: FakeHerdr, tmp_path: Path,
                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     now = 1_000_000.0
