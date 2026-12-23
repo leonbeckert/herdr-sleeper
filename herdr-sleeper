@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.90"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.91"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -13477,8 +13477,11 @@ def carry_records(old: str, new: str) -> None:
         moved = True
     for key, inc in list(data["inline"].items()):
         if isinstance(inc, dict) and inc.get("uuid") == old:
-            data["inline"][f"{new}{key[len(old):]}" if key.startswith(old) else key] = {**data["inline"].pop(key),
-                                                                                       "uuid": new}
+            rekey = f"{new}{key[len(old):]}" if key.startswith(old) else key
+            data["inline"][rekey] = {**data["inline"].pop(key), "uuid": new}
+            rec = data["sessions"].get(new)
+            if isinstance(rec, dict) and rec.get("inline") == key:
+                rec["inline"] = rekey  # the session record follows its incident (stale_limit_record reads it)
             moved = True
     if moved:
         write_json(LIMITED, data)
@@ -13583,6 +13586,23 @@ def note_monitor(slots: list[str], usage: dict, data: dict, config: dict, now: f
         send_note(target, body)
 
 
+def stale_limit_record(data: dict, rec: object, agent: dict | None = None, now: float | None = None) -> str | None:
+    """Why a limited session's record is over without any note, or None: its inline incident ended
+    because the session works again (a reply followed, or it runs on another slot now). Without this
+    the record stayed and remind_limited later sent a "limit reset" note that said nothing true (mini2
+    efficiency, 2026-12-23: a reply ended its incident 12-22 00:17, the note came 39 h later). A record
+    that still owes a note is pay_owed_limit_notes'."""
+    if not isinstance(rec, dict) or isinstance(rec.get("owed"), dict):
+        return None
+    inc = data["inline"].get(rec.get("inline")) if isinstance(rec.get("inline"), str) else None
+    if not isinstance(inc, dict):
+        return None
+    why = inc.get("retired_why") if inc.get("retired") else None
+    if not inc.get("retired") and agent is not None and now is not None:
+        why = incident_over(inc, agent, now)  # tend_inline_limits retires it later in this tick (codex-review)
+    return why if isinstance(why, str) and (why == "a reply followed" or why.startswith("runs on slot")) else None
+
+
 def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
     """Limited sessions still waiting idle: the one whose slot has room again (its reset passed)
     is told to go on; one on another slot than the active one with room is restarted."""
@@ -13594,6 +13614,12 @@ def remind_limited(agents: list[dict], config: dict, now: float) -> dict | None:
     by_uuid = {(a.get("agent_session") or {}).get("value"): a for a in agents if a.get("agent") == "claude"}
     changed = False
     for uuid, rec in list(data["sessions"].items()):
+        why = stale_limit_record(data, rec, by_uuid.get(uuid), now)
+        if why:
+            data["sessions"].pop(uuid)
+            changed = True
+            event("limit-session-over", uuid=uuid, name=rec.get("name"), slot=rec.get("slot"), why=why)
+            continue
         agent = by_uuid.get(uuid)
         if not isinstance(rec, dict) or agent is None or agent.get("agent_status") not in SLEEPABLE_STATUSES:
             continue

@@ -14424,3 +14424,58 @@ def test_one_unreadable_transcript_does_not_hide_a_refused_login(
     monkeypatch.setattr(sleeper, "stalled_turn", stalled)
     sleeper.tend_auth([broken, *fake.agents], cfg, T0)
     assert len(notes) == 1 and ar_events("auth-refused-error")
+
+
+# ------------------------------------------------------- mini2 efficiency 2026-12-23: a stale "limit reset" note
+
+@pytest.mark.parametrize("why", ["a reply followed", "runs on slot b", "reset passed", "owed"])
+def test_a_session_working_again_gets_no_limit_reset_note(fake: FakeHerdr, tmp_path: Path,
+                                                          monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    """A reply ended efficiency's incident 12-22 00:17, its remind_limited record stayed, and 39 h later it
+    got "Your slot's usage limit has reset" while working normally. Checked inside remind_limited, so the
+    same tick and records left from before the fix are covered (codex-review)."""
+    now = 1_000_000.0
+    usage = {"a": {"seven_day": {"used_percentage": 1, "resets_at": now + 86400}, "seen_at": now - 30}}
+    limit_setup(fake, tmp_path, monkeypatch, EMPTY_SCREEN, active="a", usage=usage)
+    fake.agents[0].update(agent_status="idle")
+    key = f"{UUID}:a:{int(now + 86400)}"
+    rec = {"slot": "a", "at": now - 3600, "pane": "w1:p1", "name": "a", "inline": key}
+    if why == "owed":
+        rec["owed"] = {"note": "reset", "slot": "a", "id": "x", "at": now - 60}
+    sleeper.write_json(sleeper.LIMITED, {
+        "sessions": {UUID: rec},
+        "inline": {key: {"uuid": UUID, "slot": "a", "at": now - 3600, "retired": now - 1800,
+                         "retired_why": "a reply followed" if why == "owed" else why}}})
+    sleeper.remind_limited(fake.agents, sleeper.DEFAULTS, now)
+    assert (UUID in sleeper.read_limited()["sessions"]) == (why == "owed")  # "reset passed": released with its note
+    assert bool(ar_events("limit-session-over")) == (why in ("a reply followed", "runs on slot b"))
+    assert any(sleeper.RESET_NOTE.format(slot="a") in b for b in mailbox_bodies(fake)) == (why == "reset passed")
+
+
+def test_a_copied_sessions_limit_record_follows_its_incident(fake: FakeHerdr, tmp_path: Path) -> None:
+    """codex-review: carry_records re-keyed the incident but left the session record's link on the old key."""
+    accounts(tmp_path, "a")
+    new = "30603f77-21a6-4a16-9f2b-77a87efbc665"
+    key = f"{UUID}:a:5000"
+    sleeper.write_json(sleeper.LIMITED, {"sessions": {UUID: {"slot": "a", "at": 1.0, "inline": key}},
+                                         "inline": {key: {"uuid": UUID, "slot": "a", "at": 1.0}}})
+    sleeper.carry_records(UUID, new)
+    data = sleeper.read_limited()
+    assert list(data["inline"]) == [f"{new}:a:5000"] and data["sessions"][new]["inline"] == f"{new}:a:5000"
+
+
+def test_a_reply_since_the_last_tick_stops_the_limit_reset_note_in_the_same_tick(
+        fake: FakeHerdr, state: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """codex-review 01a2a35a: remind_limited runs before tend_inline_limits retires the incident."""
+    ctx = inline_setup(fake, state, tmp_path, monkeypatch)
+    sleeper.watch_tick({}, sleeper.DEFAULTS)
+    data = sleeper.read_limited()
+    (key,) = data["inline"]
+    data["sessions"][UUID] = {"slot": "a", "at": HIT, "pane": "w1:p1", "name": "a", "inline": key}
+    sleeper.write_json(sleeper.LIMITED, data)
+    write_transcript(state, said(HIT - 60), limit_line(HIT), said(HIT + 100), replied(HIT + 110))
+    ctx["clock"]["t"] += 60
+    assert not sleeper.read_limited()["inline"][key].get("retired")
+    sleeper.remind_limited(fake.agents, sleeper.DEFAULTS, ctx["clock"]["t"])
+    assert UUID not in sleeper.read_limited()["sessions"]
+    assert [e["why"] for e in inline_events("limit-session-over")] == ["a reply followed"]
