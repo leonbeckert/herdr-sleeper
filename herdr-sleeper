@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.93"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.94"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -268,6 +268,7 @@ DEFAULTS = {
     "limit_monitor": "",         # session told when every account slot is at its limit (mbp/dev-mini-setup)
     "limit_blocker_notify": "",  # session told once per incident when a session at its weekly limit can't be moved
     "mail_held_notify": "",      # session told of mail held 2 h, of a displaced session and of set-aside mail (B-650)
+    "coadmin_notify": "",        # session the co-admin types in: told of each new `ask --to coadmin` (B-649)
     "codex_stuck": True,         # report Codex panes held by a menu or the usage limit; continue after the reset
     "auto_resume": True,         # continue claude turns that died on a network or API error, once the API answers
     "auto_resume_max_age_hours": 24.0,  # older errors are left alone (TOML: auto_resume_max_age = "24h")
@@ -826,7 +827,7 @@ def load_config() -> tuple[dict, dict[str, str]]:
         old, sep, new = a.partition("=")
         if not sep or not MACHINE_RE.fullmatch(old) or not MACHINE_RE.fullmatch(new) or old == new:
             raise ConfigError(f'machine_aliases entry {a!r} must be "old=new", two different labels like dev1')
-    for key in ("limit_monitor", "limit_blocker_notify", "mail_held_notify"):
+    for key in ("limit_monitor", "limit_blocker_notify", "mail_held_notify", "coadmin_notify"):
         monitor = values[key]
         if not isinstance(monitor, str) or (monitor and not REMOTE_TARGET_RE.fullmatch(monitor.replace("/", ":", 1))):
             raise ConfigError(f"{key} must be a session name or machine/name, like mbp/dev-mini-setup")
@@ -3559,6 +3560,24 @@ def mail_notify_target() -> str:
         return ""
 
 
+def notify_coadmin(ask_id: str, rec: dict, place: str) -> None:
+    """B-649: one line about a new co-admin item to config coadmin_notify (the session the co-admin types
+    in), relayed like any mail: where it waits and how to answer, never its context. Nothing without
+    the key (`ask --inbox --to coadmin` still lists it)."""
+    try:
+        target = str(load_config()[0].get("coadmin_notify") or "")
+    except SleeperError:
+        target = ""
+    if not target:
+        return
+    what = "to-do" if ask_kind(rec) == TODO else "question"
+    send_note(target, f"New co-admin {what}: ask {ask_id} from {clean_text(rec.get('asker'))} "
+                      f"in {place}: {clean_text(rec.get('question'))[:200]}. It is answered in its co-admin panel, "
+                      "right of that session's pane (`herdr-sleeper ask --inbox --to coadmin` lists every open one). "
+                      "Tell the co-admin; never answer it yourself.")
+    event("ask-coadmin-notice", id=ask_id, to=target)
+
+
 def notice_mail_hold(uuid: str, name: str, pane: str | None, hold: dict, agents: list[dict],
                      now: float | None = None) -> None:
     """B-650: once mail waited MAIL_HELD_NOTICE_SECONDS, one notice per held incident (until the mailbox
@@ -3684,6 +3703,9 @@ def envelope(msg: dict) -> str:
     if msg.get("kind") == OWNER_ANSWER:
         return (f"{OWNER_ANSWER_HEADER} {msg.get('ask', '?')}, typed in its ask panel "
                 f"(herdr-sleeper, msg {msg['id']})]\n\n{msg['body']}")
+    if msg.get("kind") == COADMIN_ANSWER:   # B-649: the panel used, not who typed; never the owner's word
+        return (f"{COADMIN_ANSWER_HEADER} {msg.get('ask', '?')}, typed in its co-admin panel; the co-admin's word "
+                f"for Klinikon only, not the owner's (herdr-sleeper, msg {msg['id']})]\n\n{msg['body']}")
     sender = msg["from"]
     if "/" not in sender:
         with contextlib.suppress(ConfigError):
@@ -3720,8 +3742,8 @@ def body_problem(body: str) -> str | None:
         return f"message over {DELIVER_MAX_BYTES} bytes; send a file path instead"
     if CONTROL_CHARS.search(body):
         return "message contains control characters (only newlines and tabs are typed in)"
-    if OWNER_ANSWER_HEADER in body:
-        return "message imitates an owner's answer; only an ask tab sends those"
+    if imitated_answer(body):
+        return f"message imitates {imitated_answer(body)}; only an ask panel sends those"
     return None
 
 
@@ -3824,8 +3846,9 @@ def reply_target(ref: str, me: str | None) -> str:
     rec = archived(ref)
     if rec is None:
         raise SleeperError(f"no message {ref} on this machine to reply to; name the target")
-    if rec.get("kind") == OWNER_ANSWER:
-        raise SleeperError(f"msg {ref} is the owner's answer to an ask; answer the owner in your own session")
+    if rec.get("kind") in ANSWER_KINDS:
+        raise SleeperError(f"msg {ref} is an answer to your ask, typed in its panel; answer in your own session "
+                           "(or ask again)")
     if not me or not continues(me, rec.get("to")):
         raise SleeperError(f"msg {ref} was not sent to you; name the target")
     sender = str(rec.get("from") or "")
@@ -6367,7 +6390,7 @@ REDACTED = "[redacted]"
 def redact(text: str) -> str:
     """text with credential-looking values replaced (a key's name stays, its value goes). Commit and
     session ids (hex, uuids) are kept: they are what a result names."""
-    text = text.replace(OWNER_ANSWER_HEADER, "[owner's answer")  # only an ask panel's mail may carry it
+    text = defang_answer_headers(text)  # only an ask panel's mail may carry them
     for pat in SECRET_PATTERNS:
         text = pat.sub(REDACTED, text)
     text = SECRET_BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", text)
@@ -6433,8 +6456,8 @@ def summary_from_args(args: argparse.Namespace, stdin_ok: bool = True) -> tuple[
             continue
         if len(flat) > SUMMARY_MAX:
             return None, f"--{k} is longer than {SUMMARY_MAX} characters (say it shorter; the record is a summary)"
-        if OWNER_ANSWER_HEADER in flat:
-            return None, f"--{k} imitates an owner's answer"
+        if imitated_answer(flat):
+            return None, f"--{k} imitates {imitated_answer(flat)}"
         out[k] = redact(flat)
     return out or None, None
 
@@ -6456,7 +6479,7 @@ def _prompt_body(text: str) -> str:
     text = PASTE_WRAP_RE.sub("", text)
     text = re.sub(r"</pasted_content[^>\n]*>", "", text).strip()
     first, _, rest = text.partition("\n")
-    if first.startswith("[relayed from ") or first.startswith(OWNER_ANSWER_HEADER):
+    if first.startswith("[relayed from ") or first.startswith(ANSWER_HEADERS):
         text = rest.strip()
     return text
 
@@ -7715,10 +7738,43 @@ ASK_RENOTIFY_SECONDS = 30 * 60     # an item open this long is notified again (a
 TODO_MARK = "❗ "                   # a to-do's mark in the sidebar row, the toast and its card
 OWNER_ANSWER = "owner-answer"      # mailbox `kind` of an answer typed in an ask panel
 OWNER_ANSWER_HEADER = "[the owner's answer to your ask"  # only envelope() writes it; deliver refuses it in a body
+# B-649 (owner 2026-12-22, ask da693ad7): `ask --to coadmin` files a Klinikon question for the co-admin. Its
+# items sit in a panel of their own (never mixed with the owner's), are not mirrored to the owner's phone,
+# toast nobody and show as "waits on co-admin" (idle), not "needs you". Its answer arrives under
+# COADMIN_ANSWER_HEADER, never the owner's. Both people type as `dev`, so the header proves which panel
+# was used, not who typed; a co-admin answer never approves an owner-only act (the managed rules say so).
+COADMIN = "coadmin"                # an ask's `recipient`; absent (every older record) or "owner": the owner
+OWNER = "owner"
+COADMIN_ANSWER = "coadmin-answer"  # mailbox `kind` of an answer typed in a co-admin panel
+COADMIN_ANSWER_HEADER = "[the co-admin's answer to your ask"
+ANSWER_HEADERS = (OWNER_ANSWER_HEADER, COADMIN_ANSWER_HEADER)
+ANSWER_KINDS = (OWNER_ANSWER, COADMIN_ANSWER)
+COADMIN_STATE_LABEL = "waits on co-admin"
+COADMIN_RAN_SENDER = "coadmin-ran"
 QUESTION, TODO = "question", "todo"
 ASK_TALK = "?"                     # question: talk it over in the session first (the item stays open)
 TODO_DONE, TODO_CANT = "d", "x"    # to-do: done / can't or won't (x REASON)
 ASK_STATE_LABEL = "needs you"      # the sidebar's state text for a panel (a Claude menu still says blocked)
+
+
+def ask_recipient(rec: dict) -> str:
+    """Whom an ask record is for: COADMIN only when it says so, the owner otherwise (older records too)."""
+    return COADMIN if isinstance(rec, dict) and rec.get("recipient") == COADMIN else OWNER
+
+
+def recipient_words(recipient: str) -> str:
+    return "the co-admin" if recipient == COADMIN else "the owner"
+
+
+def imitated_answer(text: str) -> str | None:
+    """Which answer header text carries, in words, or None (B-649: the co-admin's is refused like the owner's)."""
+    return ("an owner's answer" if OWNER_ANSWER_HEADER in text
+            else "a co-admin's answer" if COADMIN_ANSWER_HEADER in text else None)
+
+
+def defang_answer_headers(text: str) -> str:
+    """text with both answer headers broken, so no text but envelope()'s own can carry one."""
+    return text.replace(OWNER_ANSWER_HEADER, "[owner's answer").replace(COADMIN_ANSWER_HEADER, "[co-admin's answer")
 
 
 def text_problem(text: str | None, what: str, limit: int) -> str | None:
@@ -7728,8 +7784,8 @@ def text_problem(text: str | None, what: str, limit: int) -> str | None:
         return f"{what} is over {limit} characters"
     if CONTROL_CHARS.search(text) or "\n" in text:
         return f"{what} must be one line without control characters"
-    if OWNER_ANSWER_HEADER in text:
-        return f"{what} imitates an owner's answer"
+    if imitated_answer(text):
+        return f"{what} imitates {imitated_answer(text)}"
     return None
 
 
@@ -7967,6 +8023,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
         me = this_machine()
     asker_place = ui_place({"place": places.get(me_pane), "machine": me})
     ask_id = hashlib.sha256(f"{uuid}\0{time.time_ns()}\0{title}".encode()).hexdigest()[:8]
+    recipient = COADMIN if getattr(args, "to", None) == COADMIN else OWNER
     rec = {"state": "open", "type": kind, "uuid": uuid, "asker": name, "asker_agent": agent_name,
            "asker_pane": me_pane, "asker_tab": hit.get("tab_id"), "asker_terminal": me_term,
            "asker_place": asker_place,
@@ -7975,6 +8032,8 @@ def cmd_ask(args: argparse.Namespace) -> int:
            "created_ts": time.time()}
     if ask_re:  # the relayed message this ask is about: the panel shows it, `thread` links them
         rec.update(re=ask_re, thread=thread_of(ask_re))
+    if recipient == COADMIN:   # set once here, never changed: the panel and the answer's header follow it
+        rec["recipient"] = COADMIN
     if copy is not None:  # a command the owner pastes somewhere: `c` copies it exactly
         rec["copy"] = copy
         if getattr(args, "copy_plain", False):
@@ -7983,13 +8042,16 @@ def cmd_ask(args: argparse.Namespace) -> int:
             rec["copy_output"] = True
     with locked():
         asks = read_asks()
-        mine = open_asks(uuid, agent_name, asks, me_pane, me_term)
-        if len(mine) >= ASK_OPEN_MAX:
-            print(f"ask: you have {len(mine)} open items for the owner already (at most {ASK_OPEN_MAX}); "
-                  "withdraw one that no longer matters (`herdr-sleeper ask --list`)", file=sys.stderr)
-            return 1
-        for _k, v in mine:  # the same session, maybe under a new session id after /clear: follow it
+        every = open_asks(uuid, agent_name, asks, me_pane, me_term)
+        for _k, v in every:  # the same session, maybe under a new session id after /clear: follow it
             v.update(uuid=uuid, asker=name, asker_pane=me_pane, asker_tab=hit.get("tab_id"), asker_terminal=me_term)
+        # one panel per recipient: the owner's items and the co-admin's never share a panel (B-649)
+        mine = [(k, v) for k, v in every if ask_recipient(v) == recipient]
+        if len(mine) >= ASK_OPEN_MAX:
+            print(f"ask: you have {len(mine)} open items for {recipient_words(recipient)} already (at most "
+                  f"{ASK_OPEN_MAX}); withdraw one that no longer matters (`herdr-sleeper ask --list`)",
+                  file=sys.stderr)
+            return 1
         panel = next((v for _k, v in mine if v.get("panel")), None)
         used = {v.get("slot") for _k, v in mine}
         rec["slot"] = next(n for n in range(1, ASK_OPEN_MAX + 1) if n not in used)
@@ -8015,22 +8077,31 @@ def cmd_ask(args: argparse.Namespace) -> int:
             set_panel_pane(rec["panel"], moved)
             joined = True
     if not joined:
-        problem, others = open_ask_panel(rec["panel"], hit, drop=ask_id)
+        problem, others = open_ask_panel(rec["panel"], hit, drop=ask_id, recipient=recipient)
         if problem:
             if others:  # parallel joiners' items: open their panel at once, still under the reservation
-                again, _left = open_ask_panel(rec["panel"], hit)
+                again, _left = open_ask_panel(rec["panel"], hit, recipient=recipient)
                 if again:
                     say(f"ask panel {rec['panel']}: reopening for the joined items failed too: {again}")
             print(f"ask: could not open the ask panel: {problem}", file=sys.stderr)
             return 1
     panel_rec = read_asks().get(ask_id) or rec
     event("ask-opened", id=ask_id, kind=kind, asker=name, uuid=uuid, panel=rec["panel"], pane=panel_rec.get("pane"),
-          joined=joined)
+          joined=joined, recipient=recipient)
     what = "to-do" if kind == TODO else "ask"
-    where = "joins your open ask panel" if joined else "is open in a new ask panel"
-    print(f"{what} {ask_id} (item {rec['slot']}) {where}, right of your pane in {asker_place} (shown as "
-          "\"needs you\": waiting on the owner). Keep working: the owner's answer arrives as a message, marked as "
-          f"the owner's answer to this ask. Other open questions go in asks of their own (up to {ASK_OPEN_MAX}). "
+    if recipient == COADMIN:
+        what = "co-admin " + what
+        notify_coadmin(ask_id, rec, asker_place)
+        where = "joins your open co-admin panel" if joined else "is open in a new co-admin panel"
+        shown = ("shown as \"waits on co-admin\"). Keep working: the co-admin's answer arrives as a message, marked "
+                 "as the co-admin's answer to this ask (the co-admin's word on Klinikon only, never the owner's). Name it as "
+                 f"\"co-admin ask {ask_id}\" and start the request's paragraph with \"Co-admin:\" in your reply")
+    else:
+        where = "joins your open ask panel" if joined else "is open in a new ask panel"
+        shown = ("shown as \"needs you\": waiting on the owner). Keep working: the owner's answer arrives as a "
+                 "message, marked as the owner's answer to this ask")
+    print(f"{what} {ask_id} (item {rec['slot']}) {where}, right of your pane in {asker_place} ({shown}. "
+          f"Other open questions go in asks of their own (up to {ASK_OPEN_MAX}). "
           f"Withdraw it with `herdr-sleeper ask --withdraw {ask_id}` once it no longer matters"
           + (f", or close it with `herdr-sleeper ask --done {ask_id}` once you have checked it is done yourself."
              if kind == TODO else "."))
@@ -8074,7 +8145,8 @@ def start_panel(panel_id: str, hit: dict) -> tuple[str | None, str | None, str |
     return None, None, problem
 
 
-def open_ask_panel(panel_id: str, hit: dict, drop: str | None = None) -> tuple[str | None, bool]:
+def open_ask_panel(panel_id: str, hit: dict, drop: str | None = None,
+                   recipient: str = OWNER) -> tuple[str | None, bool]:
     """Open the panel (start_panel), record its pane on every open item of that panel and adopt the
     session's tab-design items. (None, _) on success. On failure (what failed, any items left): the
     records lose pane and reservation, except that with `drop` (the caller's own item, removed
@@ -8105,8 +8177,8 @@ def open_ask_panel(panel_id: str, hit: dict, drop: str | None = None) -> tuple[s
                 v.update(pane=pane, tab=tab)
                 for done in ("orphan_ts", "opening_ts", "reopen_failed_ts", "reopen_failures"):
                     v.pop(done, None)
-            elif not v.get("panel") and ask_is_mine(v, session, hit.get("name"), hit.get("pane_id"),
-                                                    hit.get("terminal_id")):
+            elif not v.get("panel") and ask_recipient(v) == recipient == OWNER and ask_is_mine(
+                    v, session, hit.get("name"), hit.get("pane_id"), hit.get("terminal_id")):
                 legacy.append(dict(v, id=k))  # the tab design's item: its tab closes, the panel shows it
                 used = {x.get("slot") for x in asks.values() if x.get("panel") == panel_id and x.get("state") == "open"}
                 v.update(panel=panel_id, pane=pane, tab=tab,
@@ -8210,7 +8282,8 @@ def reap_lost_asks(agents: list[dict] | None = None) -> list[str]:
                 for _k, v in cur:
                     v["opening_ts"] = time.time()
                 write_json(ASKS, fresh)
-            problem, _left = open_ask_panel(panel_id, row)  # a tab-design item is adopted into it
+            # a tab-design item (always the owner's) is adopted only into an owner's panel (B-649)
+            problem, _left = open_ask_panel(panel_id, row, recipient=ask_recipient(cur[0][1]))
             if problem:
                 with locked():
                     fresh = read_asks()
@@ -8255,6 +8328,12 @@ def list_asks(args: argparse.Namespace) -> int:
     everywhere = getattr(args, "everywhere", False) or getattr(args, "inbox", False)
     if everywhere:
         rows, problems = rows_everywhere(rows, args.all)
+    # whose: --to names one; the owner's inbox is the owner's alone (B-649); a plain --list shows all
+    whose = getattr(args, "to", None) or (OWNER if getattr(args, "inbox", False) else None)
+    others = 0
+    if whose:
+        others = sum(1 for r in rows if ask_recipient(r) != whose and r.get("state") == "open")
+        rows = [r for r in rows if ask_recipient(r) == whose]
     if args.json:
         print(json.dumps(rows, indent=2))
         for p in problems:
@@ -8265,10 +8344,14 @@ def list_asks(args: argparse.Namespace) -> int:
         old = now - float(r.get("created_ts") or now) > ASK_STALE_SECONDS
         flag = " STALE" if r.get("state") == "open" and old else (" LOST" if r.get("state") == "lost" else "")
         who = f"{r.get('machine') or '?'}/{r.get('asker', '?')}" if everywhere else r.get("asker", "?")
+        flag += " (co-admin)" if ask_recipient(r) == COADMIN and whose != COADMIN else ""
         print(f"{r['id']}  {r.get('state', '?'):9} {ask_kind(r):8} {clean_text(who):28} "
               f"{clean_text(r.get('asker_place') or '-'):40} {clean_text(r.get('question', ''))}{flag}")
     if not rows:
-        print("no open asks")
+        print("no open asks" + (" for the co-admin" if whose == COADMIN else ""))
+    if others:
+        print(f"({others} open for {'the owner' if whose == COADMIN else 'the co-admin'}: "
+              f"`herdr-sleeper ask --inbox --to {OWNER if whose == COADMIN else COADMIN}`)")
     for p in problems:
         print(f"UNREACHABLE {p}")
     return 3 if problems else 0
@@ -8882,6 +8965,7 @@ def tend_ask_mirrors() -> None:
     for ask_id, rec in asks.items():
         try:
             if not isinstance(rec, dict) or rec.get("state") != "open" or rec.get("talk") \
+                    or ask_recipient(rec) == COADMIN \
                     or not ASK_ID_RE.fullmatch(str(ask_id)) or mirror_alive(ask_id):
                 continue
             st = read_mirror_state(ask_id)
@@ -8938,7 +9022,8 @@ def _run_mirror(ask_id: str) -> int:
     rec = read_asks().get(ask_id)
     binary = moshi_binary()
     MIRRORED.update(ready=None)
-    if not isinstance(rec, dict) or rec.get("state") != "open" or not binary or not moshi_ready():
+    if not isinstance(rec, dict) or rec.get("state") != "open" or ask_recipient(rec) == COADMIN \
+            or not binary or not moshi_ready():   # the owner's phone never gets a co-admin item (B-649)
         write_mirror_state(ask_id, outcome="gone")
         return 0
     choices = mirror_choices(rec)
@@ -9089,9 +9174,11 @@ def copy_text(ask_id: str, rec: dict, plain: bool = False) -> str:
     delim = f"HS_RAN_{ask_id}"
     while any(line.strip() == delim for line in cmd.splitlines()):
         delim += "_"
-    ran = " ".join(["herdr-sleeper", "ran", *(["--output"] if rec.get("copy_output") else []), ask_id,
+    coadmin = ["--coadmin"] if ask_recipient(rec) == COADMIN else []   # an older `ran` fails the probe: plain run
+    ran = " ".join(["herdr-sleeper", "ran", *coadmin, *(["--output"] if rec.get("copy_output") else []), ask_id,
                     *(shlex.quote(t) for t in targets)])
-    return (f"if herdr-sleeper ran --probe >/dev/null 2>&1; then {ran}; else echo '[no herdr-sleeper here: "
+    probe = " ".join(["herdr-sleeper", "ran", "--probe", *coadmin])
+    return (f"if {probe} >/dev/null 2>&1; then {ran}; else echo '[no herdr-sleeper here: "
             "no report; answer the to-do in its panel]' >&2; eval \"$(cat)\" </dev/tty; fi "
             f"<<'{delim}'\n{cmd.rstrip(chr(10))}\n{delim}")
 
@@ -9297,7 +9384,9 @@ def cmd_ran(args: argparse.Namespace) -> int:
     Once the command is read it always runs: a report that can't be sent never costs the command.
     Exits with the command's code."""
     if args.probe:
-        return 0  # the copied form asks first: an older herdr-sleeper without `ran` falls back
+        return 0  # the copied form asks first: an older herdr-sleeper without `ran` (or `--coadmin`) falls back
+    coadmin = bool(getattr(args, "coadmin", False))   # the command came from a co-admin panel (B-649)
+    who = recipient_words(COADMIN if coadmin else OWNER)
     if sys.stdin.isatty():
         print("ran: the command comes on stdin (the heredoc the panel's c copies)", file=sys.stderr)
         return 2
@@ -9367,25 +9456,26 @@ def cmd_ran(args: argparse.Namespace) -> int:
                    "the same command again.")
     else:
         verdict = (f"It failed: withdraw the to-do (`herdr-sleeper ask --withdraw {args.ask_id}`) and ask a new one "
-                   "with the fix if the owner still has a step.")
-    body = (f"The command of your ask {args.ask_id} ran on {machine} in {cwd}{where}, pasted from its panel: exit "
+                   f"with the fix if {who} still has a step.")
+    body = (f"The command of your {'co-admin ' if coadmin else ''}ask {args.ask_id} ran on {machine} in {cwd}{where}, pasted from its panel: exit "
             f"{code}{sig} after {took_s}. {verdict}")
     if code != 0 or args.output:
         if keys:  # what the owner typed may be in it (echoed, or erased and redrawn): nothing leaves
-            body += ("\nIts output is not reported: the owner typed into the command, and the screen may show "
-                     "what they typed (a password, say). Ask the owner for the lines you need.")
+            body += (f"\nIts output is not reported: {who} typed into the command, and the screen may show "
+                     f"what they typed (a password, say). Ask {who} for the lines you need.")
         else:
             tail = ran_tail(raw)
             n = tail.count("\n") + 1 if tail else 0
             body += (f"\nIts last {n} line{'s' if n != 1 else ''} (credential-looking values redacted):\n{tail}"
                      if tail else "\nIt printed nothing.")
     else:
-        body += "\nIts output stays with the owner (the ask did not ask for it: `ask --copy-output`)."
+        body += f"\nIts output stays with {who} (the ask did not ask for it: `ask --copy-output`)."
     print(f"\n[herdr-sleeper ran: exit {code}; reporting to {clean_text(targets[0])} …]", flush=True)
     problem = ""
     try:
         for target in targets:
-            sent = subprocess.run([sys.executable, str(SELF), "deliver", target, "--from", RAN_SENDER,
+            sent = subprocess.run([sys.executable, str(SELF), "deliver", target, "--from",
+                                   COADMIN_RAN_SENDER if coadmin else RAN_SENDER,
                                    "--re", args.ask_id], input=body, text=True, capture_output=True, check=False)
             if sent.returncode in (0, 3):
                 print("[the result went to " + clean_text(target) + (
@@ -9399,14 +9489,17 @@ def cmd_ran(args: argparse.Namespace) -> int:
 
 
 def send_answer(ask_id: str, state: str, body: str, keep_open: bool,
-                focused: bool | None = None) -> tuple[str, str]:
+                focused: bool | None = None, recipient: str = OWNER) -> tuple[str, str]:
     """Queue the owner's answer and close the item in one step (a withdraw either came first, and
     nothing is sent, or comes after and finds it closed). The stored answer is the text queued.
     Never waits: the session's mailbox lock is only tried, then the global lock (that order:
     finish_delivery holds the mailbox lock while it takes the global one; close_session takes the
     mailbox lock without waiting) for at most a moment; busy, the panel retries. Delivery runs
     detached. Returns (SENT, GONE or BUSY, the line for the panel). `focused`: whether the panel
-    had the focus when it was confirmed, kept in the record only (forensics, not proof)."""
+    had the focus when it was confirmed, kept in the record only (forensics, not proof). `recipient`:
+    whose panel (or phone) took the answer; an item for anyone else is never answered from there, and
+    the message kind (so its header) follows the record read under the lock, never the caller (B-649)."""
+    body = defang_answer_headers(body)   # typed or pasted text never carries a header of its own
     rec = read_asks().get(ask_id)
     if not isinstance(rec, dict) or rec.get("state") != "open":
         return GONE, "That item was withdrawn or answered meanwhile; nothing sent."
@@ -9424,7 +9517,9 @@ def send_answer(ask_id: str, state: str, body: str, keep_open: bool,
                 rec = asks.get(ask_id)
                 if not isinstance(rec, dict) or rec.get("state") != "open":
                     return GONE, "That item was withdrawn or answered meanwhile; nothing sent."
-                extra = {"kind": OWNER_ANSWER, "ask": ask_id, "re": ask_id, "thread": rec.get("thread") or ask_id,
+                if ask_recipient(rec) != recipient:
+                    return GONE, f"That item is for {recipient_words(ask_recipient(rec))}, not answered here; nothing sent."
+                extra = {"kind": COADMIN_ANSWER if recipient == COADMIN else OWNER_ANSWER, "ask": ask_id, "re": ask_id, "thread": rec.get("thread") or ask_id,
                          "to_name": rec.get("asker")}
                 msg, status = queue_message(uuid, sender, body, msg_id, extra=extra)
                 if status != "new":  # queued before (a crash between queue and record, a second talk): that text
@@ -9475,19 +9570,22 @@ def panel_report(pane: str, items: list, argv: list[str], cur: str | None = None
     machine = clean_text(first.get("machine") or "")
     mark = TODO_MARK if ask_kind(first) == TODO else ASK_MARK
     title = ask_title(first, 200)[len(mark):]
-    display = fit_to(f"{mark}{machine + '/' if machine else ''}{clean_text(first.get('asker'))} ({len(items)}): "
-                     f"{title}", 80)
+    # a co-admin panel is idle, "waits on co-admin": never the owner's "needs you" row on top (B-649)
+    coadmin = ask_recipient(first) == COADMIN
+    state, label = ("idle", COADMIN_STATE_LABEL) if coadmin else ("blocked", ASK_STATE_LABEL)
+    display = fit_to(f"{mark}{'co-admin: ' if coadmin else ''}{machine + '/' if machine else ''}"
+                     f"{clean_text(first.get('asker'))} ({len(items)}): {title}", 80)
     try:
-        herdr("pane", "report-agent", pane, "--source", ASK_SOURCE, "--agent", ASK_AGENT, "--state", "blocked",
+        herdr("pane", "report-agent", pane, "--source", ASK_SOURCE, "--agent", ASK_AGENT, "--state", state,
               "--message", fit_to(f"{mark}{clean_text(first.get('question'))}", 120), "--", *argv)
         herdr("pane", "report-metadata", pane, "--source", ASK_META_SOURCE, "--agent", ASK_AGENT,
-              "--display-agent", display, "--state-label", f"blocked={ASK_STATE_LABEL}",
+              "--display-agent", display, "--state-label", f"{state}={label}",
               "--token", f"{ASK_TOKEN}={ask_title(first, 80)}", check=False)
     except SleeperError as exc:
         return f"report failed ({exc}); retrying"
     info = ask_pane_info(pane)
-    if info.get("agent") != ASK_AGENT or info.get("agent_status") != "blocked":
-        return (f"Herdr shows this panel as {info.get('agent_status') or 'nothing'}, not blocked; retrying"
+    if info.get("agent") != ASK_AGENT or info.get("agent_status") != state:
+        return (f"Herdr shows this panel as {info.get('agent_status') or 'nothing'}, not {state}; retrying"
                 if info else "could not read this panel's state back; retrying")
     return None
 
@@ -9507,7 +9605,9 @@ def pane_has_focus(pane: str | None) -> bool | None:
 
 
 def panel_notify(items: list[tuple[str, dict]], reminder: bool = False) -> None:
-    """One toast and one sound for a bundle of items (new ones, or ones open for long)."""
+    """One toast and one sound for a bundle of items (new ones, or ones open for long). A co-admin's
+    item gives none: the toast reaches the owner's clients (B-649)."""
+    items = [(k, r) for k, r in items if ask_recipient(r) != COADMIN]
     if not items:
         return
     rec = items[0][1]
@@ -9885,7 +9985,8 @@ def run_ask_panel(panel_id: str | None, legacy_id: str | None, keys: object) -> 
         if retry and retry["id"] not in ids:
             retry, note = None, "The item you answered was withdrawn meanwhile; nothing sent."
         if retry and time.monotonic() >= retry_at:
-            status, note = send_answer(retry["id"], retry["state"], retry["body"], retry["keep"], retry["focused"])
+            status, note = send_answer(retry["id"], retry["state"], retry["body"], retry["keep"], retry["focused"],
+                                       retry.get("recipient", OWNER))
             if status == BUSY:
                 retry_at = time.monotonic() + ASK_RETRY_SECONDS
             else:
@@ -9950,7 +10051,8 @@ def run_ask_panel(panel_id: str | None, legacy_id: str | None, keys: object) -> 
             if typed and (key in ("y", "Y") or (key == "ENTER" and not buf)):
                 pending, shown = None, ()
                 focused = pane_has_focus(pane)
-                status, note = send_answer(go["id"], go["state"], go["body"], go["keep"], focused)
+                status, note = send_answer(go["id"], go["state"], go["body"], go["keep"], focused,
+                                           go.get("recipient", OWNER))
                 if status == BUSY:
                     retry, retry_at = dict(go, focused=focused), time.monotonic() + ASK_RETRY_SECONDS
                 else:
@@ -10041,6 +10143,7 @@ def run_ask_panel(panel_id: str | None, legacy_id: str | None, keys: object) -> 
             continue
         state, body, keep = got_answer
         pending = {"id": cur, "slot": rec.get("slot"), "state": state, "body": body, "keep": keep,
+                   "recipient": ask_recipient(rec),
                    "shown": body.split("\nA: ", 1)[-1], "typed": text}
         note = ""
 
@@ -10129,6 +10232,11 @@ def cmd_ask_inbox(args: argparse.Namespace) -> int:
         rows = [dict(v, id=k) for k, v in sorted(read_asks().items(), key=lambda kv: kv[1].get("created", ""))
                 if v.get("state") == "open" or (v.get("state") == "lost" and not v.get("lost_told"))]
         rows, problems = rows_everywhere(rows, False)
+        coadmin = sum(1 for r in rows if ask_recipient(r) == COADMIN and r.get("state") == "open")
+        rows = [r for r in rows if ask_recipient(r) != COADMIN]   # the co-admin's: not the owner's inbox (B-649)
+        if coadmin:
+            problems = [*problems, f"(not shown: {coadmin} open for the co-admin, `herdr-sleeper ask --inbox --to "
+                                   "coadmin`)"]
         tty = sys.stdout.isatty()
         size = shutil.get_terminal_size((100, 30))
         print(("\033[H\033[2J" if tty else "") + "\n".join(inbox_lines(rows, problems, size.columns, tty)),
@@ -10173,9 +10281,11 @@ def thread_row(item: dict) -> str:
     """One line of `thread`: when, who to whom, what."""
     if item.get("kind") == "ask":
         return (f"{str(item.get('created', '?'))[:16]}  ask {item['id']} [{item.get('state', '?')}] by "
-                f"{item.get('asker', '?')} ({item.get('asker_place') or '-'}) to the owner: {first_line(item.get('question'))}")
+                f"{item.get('asker', '?')} ({item.get('asker_place') or '-'}) to {recipient_words(ask_recipient(item))}: "
+                f"{first_line(item.get('question'))}")
     re_ = f" re {item['re']}" if item.get("re") else ""
-    who = "the owner" if item.get("kind") == OWNER_ANSWER else item.get("from", "?")
+    who = ("the owner" if item.get("kind") == OWNER_ANSWER else "the co-admin's panel"
+           if item.get("kind") == COADMIN_ANSWER else item.get("from", "?"))
     via = (f" (spooled, fetched from {item['spooled_from']})" if item.get("spooled_from")
            else f" (spooled for {item['spooled_to']} to fetch)" if item.get("spooled_to") else "")
     return (f"{str(item.get('at', '?'))[:16]}  msg {item['id']}{re_}  {who} -> {item.get('to_name') or item.get('to', '?')}"
@@ -11362,9 +11472,10 @@ PASTE_WRAP_RE = re.compile(r"<pasted_content[^>\n]*>\s*")   # a long typed-in te
 # AUTO_RESUME_NOTE) is told by the `note` mark its archived copy carries, never by its text.
 ENVELOPE_LINE_RE = re.compile(
     r"(?m)^(?:\[the owner's answer to your ask [^\n]*?\(herdr-sleeper, msg (?P<answer>[A-Za-z0-9_-]{1,64})\)\]"
+    r"|\[the co-admin's answer to your ask [^\n]*?\(herdr-sleeper, msg (?P<canswer>[A-Za-z0-9_-]{1,64})\)\]"
     r"|(?P<peer>\[from \S+ via herdr-sleeper)"
     r"|\[relayed from (?P<sender>\S+) via herdr-sleeper, msg (?P<id>[A-Za-z0-9_-]{1,64}))")
-CHAIN_SETTERS = ("owner", "relay", "ask-answer")   # the origins that start a chain; the others inherit it
+CHAIN_SETTERS = ("owner", "relay", "ask-answer", "coadmin-answer")   # the origins that start a chain; the others inherit it
 OWNER_CHAIN_SECONDS = 7200   # an owner chain ends 2 h after his last prompt: a chat nobody watches is no to-do list
 TURN_LOCK_SECONDS = 1.0      # how long a turn hook tries for its session's lock (the hook has 5 s in all)
 
@@ -11390,12 +11501,14 @@ def envelope_kind(m: re.Match, session: str | None) -> str | None:
     such message for this session (the owner pasted an envelope, or the archive lost it)."""
     if m.group("peer"):
         return "relay"   # ao herdr-relay.py's mini → MacBook envelope: no archive here to check
-    rec = archived(m.group("answer") or m.group("id"))
+    rec = archived(m.group("answer") or m.group("canswer") or m.group("id"))
     if not rec or not session or not continues(session, rec.get("to")):
         return None
     if m.group("answer"):
         return "ask-answer" if rec.get("kind") == OWNER_ANSWER else None
-    if rec.get("kind") == OWNER_ANSWER:
+    if m.group("canswer"):   # B-649: the co-admin's panel, never counted as the owner's answer
+        return "coadmin-answer" if rec.get("kind") == COADMIN_ANSWER else None
+    if rec.get("kind") in ANSWER_KINDS:
         return None
     if rec.get("note") is True and reserved_sender(str(rec.get("from"))) and reserved_sender(m.group("sender")):
         return "sleeper-note"
@@ -11421,7 +11534,7 @@ def prompt_origin(prompt: str, session: str | None = None) -> str:
             return "owner"
         if kind:
             kinds.add(kind)
-    return next((k for k in ("relay", "ask-answer", "sleeper-note") if k in kinds), "owner")
+    return next((k for k in ("relay", "ask-answer", "coadmin-answer", "sleeper-note") if k in kinds), "owner")
 
 
 def _waits_for_reader(text: str) -> bool:
@@ -11535,7 +11648,8 @@ def _created_epoch(rec: dict) -> float | None:
 
 
 def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
-                    started: float | None = None, reply: str = "") -> tuple[int | None, int | None, int | None]:
+                    started: float | None = None, reply: str = "",
+                    by_recipient: dict | None = None) -> tuple[int | None, int | None, int | None]:
     """(open asks this session holds, the asks that cover this reply (its own, see below, and any session's
     the reply names: named_ask_ids), asks it opened during this
     turn in any state, None for a turn without a prompt: no known start), read without the lock and without quarantining a damaged file (read_asks()
@@ -11555,7 +11669,12 @@ def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, termin
     since = started - 1 if started is not None else time.time() - NO_PROMPT_ASK_WINDOW
     covering = {str(k) for k, v in mine.items()
                 if (_created_epoch(v) or 0) >= since or (len(str(k)) >= 4 and str(k) in reply)}
-    covering |= named_ask_ids(reply, asks)
+    named = named_ask_recipients(reply, asks)
+    covering |= set(named)
+    if by_recipient is not None:   # B-649: which person's asks cover it; an id's recipient, never a guess
+        for k in covering:
+            who = ask_recipient(mine[k]) if k in mine else named.get(k, ask_recipient(asks.get(k) or {}))
+            by_recipient[who] = by_recipient.get(who, 0) + 1
     # Only a turn with a prompt has a start: the no-prompt window above is for coverage, not a turn boundary
     # (it would count one ask again in every background turn after it; codex-review 01a21a85).
     opened = None if started is None else sum(
@@ -11565,6 +11684,15 @@ def open_asks_quiet(uuid: str | None, name: str | None, pane: str | None, termin
 
 
 def named_ask_ids(reply: str, asks: dict) -> set[str]:
+    return set(named_ask_recipients(reply, asks))
+
+
+COADMIN_BEFORE_RE = re.compile(r"(?i)co-?admin[\s`*_]*$")
+# B-649: a paragraph addressed to the co-admin starts with "Co-admin:" (also bold, quoted, listed or "@co-admin,")
+COADMIN_ADDRESS_RE = re.compile(r"(?i)^[\s>*_\-]*@?co-?admin\b[*_]*\s*[:,]")
+
+
+def named_ask_recipients(reply: str, asks: dict) -> dict[str, str]:
     """Ask ids a reply names, whoever's (layout msg 5d9fc4f6, B-484: 7 of 13 false blocks were taxi-orch
     lists of ask ids, several of them other sessions' asks): an open ask on this machine named anywhere,
     in a list or in bold too, and ids right after the word "ask(s)" (the other machine's asks are not here
@@ -11572,11 +11700,36 @@ def named_ask_ids(reply: str, asks: dict) -> set[str]:
     known open ask."""
     tokens = set(ASK_ID_TOKEN_RE.findall(reply))
     if not tokens:
-        return set()
-    named = {t for t in tokens if isinstance(asks.get(t), dict) and asks[t].get("state") == "open"}
+        return {}
+    named = {t: ask_recipient(asks[t]) for t in tokens
+             if isinstance(asks.get(t), dict) and asks[t].get("state") == "open"}
     for m in ASK_NAMED_RE.finditer(reply):   # unknown here: maybe the other machine's; a closed one never covers
-        named |= {t for t in ASK_ID_TOKEN_RE.findall(m.group(1)) if t not in asks}
+        # whose it is can't be checked here: "co-admin ask X" (as `ask --to coadmin` names it) is the
+        # co-admin's, any other "ask X" the owner's, so neither covers the other's wait (B-649)
+        who = COADMIN if COADMIN_BEFORE_RE.search(reply[max(0, m.start() - 16):m.start()]) else OWNER
+        named.update({t: who for t in ASK_ID_TOKEN_RE.findall(m.group(1)) if t not in asks})
     return named
+
+
+def wait_needs(text: str) -> set[str]:
+    """B-649: whom a reply that waits (waits_rule) waits on. The owner, unless paragraphs of its tail are
+    addressed to the co-admin ("Co-admin: …", COADMIN_ADDRESS_RE): those need the co-admin, and the rest
+    of the tail still needs the owner when it waits too. Mentioning the co-admin is no address (codex-review
+    01a2c2fa: "the co-admin cannot authorize this grant; please approve it" waits on the owner), and a wait
+    that only the whole tail shows stays the owner's. Empty for a reply that does not wait."""
+    if waits_rule(text)[0] not in ("question", "todo"):
+        return set()
+    tail = [p for p in re.split(r"\n\s*\n", text) if p.strip()][-3:]
+    co = [p for p in tail if COADMIN_ADDRESS_RE.match(p)]
+    if not co:
+        return {OWNER}
+    needs = set()
+    if waits_rule("\n\n".join(co))[0] in ("question", "todo"):
+        needs.add(COADMIN)
+    rest = [p for p in tail if not COADMIN_ADDRESS_RE.match(p)]
+    if not needs or (rest and waits_rule("\n\n".join(rest))[0] in ("question", "todo")):
+        needs.add(OWNER)
+    return needs
 
 
 def asks_opened_since(uuid: str | None, name: str | None, pane: str | None, terminal: str | None,
@@ -11734,6 +11887,21 @@ def log_quiet(msg: str) -> None:
                 fh.write(f"{dt.datetime.now().isoformat(timespec='seconds')} {msg}\n")
 
 
+ASK_GATE_REASON_COADMIN = (
+    "This reply asks the co-admin (a paragraph starting \"Co-admin:\"), and no co-admin ask covers it, so the "
+    "co-admin will not see it. File it now with `echo CONTEXT | herdr-sleeper ask --to coadmin --question '...' --option "
+    "'...'` (or `--todo '...'`), name it in your reply as \"co-admin ask <id>\", then end your turn. Only Klinikon "
+    "matters go to the co-admin; anything only the owner decides needs an owner ask (without --to).")
+
+
+def ask_gate_reason(row: dict) -> str:
+    """The block's reason: the owner's text, the co-admin's when only his wait is uncovered, both when both are."""
+    uncovered = row.get("uncovered") or [OWNER]
+    if COADMIN not in uncovered:
+        return ASK_GATE_REASON
+    return ASK_GATE_REASON_COADMIN if OWNER not in uncovered else ASK_GATE_REASON + " " + ASK_GATE_REASON_COADMIN
+
+
 def ask_gate(row: dict, stop_hook_active: bool) -> str | None:
     """What the gate does with this turn end: None when it doesn't apply (the reply doesn't wait on the
     owner, an ask opened this turn or named in the reply covers it, the count is unknown, this Stop
@@ -11741,8 +11909,9 @@ def ask_gate(row: dict, stop_hook_active: bool) -> str | None:
     "dry-run" or "off" (ask_gate = false). A turn the owner started in chat is gated too (owner
     2026-11-17: he looks only at the panes that need him, never at a chat). A config that can't be
     read leaves the turn alone (None)."""
+    covered = (not row["uncovered"]) if row.get("uncovered") is not None else row.get("covering_asks") != 0
     if (stop_hook_active or row.get("chain") == "unknown" or row.get("waits") not in ("question", "todo")
-            or row.get("covering_asks") != 0 or not row.get("pane")):
+            or row.get("covering_asks") is None or covered or not row.get("pane")):
         return None
     try:
         config, _ = load_config()
@@ -11776,8 +11945,14 @@ def record_turn_end(payload: dict) -> str | None:
     slot = os.environ.get("CLAUDE_ACCOUNT_SLOT") or ""
     row["slot"] = slot if ACCOUNT_SLOT.fullmatch(slot) else None  # the launcher's slot: a turn that worked (B-632)
     row["waits"], row["waits_rule"] = waits_rule(reply) if isinstance(reply, str) else ("unknown", None)
+    by_recipient: dict = {}
     row["open_asks"], row["covering_asks"], row["asks_opened"] = open_asks_quiet(
-        uuid, name, pane, terminal, started, reply if isinstance(reply, str) else "")
+        uuid, name, pane, terminal, started, reply if isinstance(reply, str) else "", by_recipient)
+    # B-649: whom it waits on, and whose wait no ask covers (an ask covers only its own recipient's wait)
+    needs = wait_needs(reply) if isinstance(reply, str) and row["waits"] in ("question", "todo") else set()
+    row["waits_to"] = sorted(needs) or None
+    row["uncovered"] = (None if row["covering_asks"] is None
+                        else sorted(n for n in needs if not by_recipient.get(n)))
     # Every turn end, a sent-back one (stop_hook_active) included: the asks this session opened since its
     # previous Stop, so a readout can see whether the gate's block led to an ask (layout msg 225c631f,
     # B-484). None when no previous Stop is recorded (the first one since v0.1.82) or the file can't be read.
@@ -11785,7 +11960,7 @@ def record_turn_end(payload: dict) -> str | None:
     row["gate"] = ask_gate(row, active)
     with contextlib.suppress(OSError):   # a row lost to the disk is a row lost to a held lock: the gate stands
         append_turn_row(row)
-    return json.dumps({"decision": "block", "reason": ASK_GATE_REASON}) if row["gate"] == "blocked" else None
+    return json.dumps({"decision": "block", "reason": ask_gate_reason(row)}) if row["gate"] == "blocked" else None
 
 
 def turn_hook(hook_event: str, payload: dict) -> None:
@@ -14179,7 +14354,7 @@ def mail_target(rec: dict, uuid: str) -> str | None:
     machine, _, name = sender.rpartition("/")
     session = rec.get("from_session")
     if (name == "herdr-sleeper" or session == uuid or rec.get("sent")
-            or rec.get("kind") in (OWNER_ANSWER, AUTO_RESUME_KIND, CODEX_CONTINUE_KIND)):
+            or rec.get("kind") in (*ANSWER_KINDS, AUTO_RESUME_KIND, CODEX_CONTINUE_KIND)):
         return None
     if valid_session_id(session) and not (machine and machine in spool_targets()):  # a spool machine: by name
         if not machine:  # a local sender as its mailbox record names it
@@ -16677,6 +16852,10 @@ def main(argv: list[str] | None = None) -> int:
                           "owner); by default only a failure's lines come back, a success says exit 0")
     akp.add_argument("--recommend", type=int, help="the option you recommend, by number (1 = first)")
     akp.add_argument("--re", help="the relayed message this ask is about (the ask tab shows it)")
+    akp.add_argument("--to", choices=(OWNER, COADMIN), default=None,
+                     help="whom the ask is for: owner (the default) or coadmin, Klinikon's co-admin (B-649): its "
+                          "own panel, shown as waiting on the co-admin, answered under the co-admin's header; "
+                          "with --list or --inbox: only that person's asks")
     akp.add_argument("--withdraw", metavar="ID", help="close your own open ask")
     akp.add_argument("--done", metavar="ID", help="close your own to-do: you checked it is done yourself")
     akp.add_argument("--list", action="store_true", help="open asks on this machine")
@@ -16699,6 +16878,7 @@ def main(argv: list[str] | None = None) -> int:
                                      "session that asked (the panel's c copies this form)")
     rnp.add_argument("--probe", action="store_true", help="exit 0: this herdr-sleeper has `ran`")
     rnp.add_argument("--output", action="store_true", help="report the last lines also when it worked")
+    rnp.add_argument("--coadmin", action="store_true", help="the command came from a co-admin panel (B-649)")
     rnp.add_argument("ask_id", nargs="?")
     rnp.add_argument("targets", nargs="*", help="MACHINE/SESSION, in order: where the result goes")
     rnp.set_defaults(fn=cmd_ran)

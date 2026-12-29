@@ -267,7 +267,7 @@ loops. An npm/bun install shows only its runtime to `lsof`, so it is never
 restarted. With claude-account's launcher (see "Subscription slots") a session
 on another slot than the active one is restarted the same way, already
 2 minutes after it went idle; event `restarted` with `kind` `account`),
-`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs`, `limit_monitor` and `limit_blocker_notify` (see "Subscription slots"), `mail_held_notify` (see "Why mail waits"), `codex_stuck` (see "A Codex pane stuck after its turn"),
+`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs`, `limit_monitor` and `limit_blocker_notify` (see "Subscription slots"), `mail_held_notify` (see "Why mail waits"), `coadmin_notify` (see "Asking the co-admin"), `codex_stuck` (see "A Codex pane stuck after its turn"),
 `auto_resume`, `auto_resume_max_age` and `auto_resume_exclude` (see "Auto-resume after a network or API error"), `ask_gate` (default on; see "Turn-end count and ask gate"), `ask_mirror` (default on: open asks on the owner's phone through moshi-hook), `dry_run` (the watcher and `scan` log `would sleep (dry run)` once per idle stretch
 instead of sleeping), `watcher` (`"plugin"`, the default: hooks spawn and
 heal the watcher; `"external"`: a service manager runs
@@ -691,6 +691,45 @@ error's class name. `herdr-sleeper turn-ends [--hours N] [--json]` sums them
 by origin and session, with what the gate did and the range the file still
 holds; a turn a block sent back (`stop_hook_active`) is not counted again as a
 wait without an ask.
+
+### Asking the co-admin: `ask --to coadmin` (*v0.1.94*, B-649)
+
+Klinikon decisions belong to a co-admin (owner 2026-12-16). A question or to-do
+for the co-admin goes in an ask of its own (owner 2026-12-22, ask da693ad7):
+
+```sh
+echo "platform's pipeline waits on a shared runner" | herdr-sleeper ask --to coadmin \
+    --question "Shared runners off for customer/klinikon?" --option off --option "keep on"
+herdr-sleeper ask --inbox --to coadmin      # every open co-admin item, all machines
+```
+
+- **Its own panel.** A session's co-admin items sit in a panel of their own,
+  never mixed with the owner's. The panel shows in the sidebar as idle,
+  "waits on co-admin", not as the owner's "needs you"; it gives no toast and
+  no sound, and the owner's phone mirror and `ask --inbox` (and the inbox
+  popup) leave it out, naming only how many there are. A tab-design record
+  (always the owner's) is never adopted into it.
+- **Who hears of it.** `coadmin_notify` (config, a session name or
+  `machine/name`; empty: nobody) gets one relayed line per new item: who
+  asks, where, the title. Never the context, and never an answer.
+- **Its own header.** An answer typed there arrives as
+  `[the co-admin's answer to your ask <id>, typed in its co-admin panel; the
+  co-admin's word for Klinikon only, not the owner's (herdr-sleeper, msg …)]`,
+  never under the owner's header. `deliver`, ask texts, options and answers
+  refuse or break both headers; `send_answer` takes the message kind from the
+  record under the lock and answers an item only from its own recipient's
+  panel. A copied command reports back as `coadmin-ran` (`ran --coadmin`; an
+  older `ran` fails the probe and the command runs plainly, without a report).
+- **What the header proves.** Owner and co-admin both type as `dev`, so the
+  header shows which panel was used, not who typed. A co-admin answer never
+  approves an owner-only act (vault, grants, guardrails, money, the minis).
+- **The ask gate counts per recipient.** A reply waits on the co-admin only in
+  a paragraph addressed to the co-admin, starting `Co-admin:` (also bold, quoted,
+  listed or `@co-admin,`); every other wait is the owner's, also one that
+  merely names the co-admin. An ask covers only a wait of its own recipient:
+  an ask opened this turn or named in the reply. An id unknown here (the other
+  machine's) counts for the co-admin only when named `co-admin ask <id>`, as
+  the confirmation prints it. The turn row records `waits_to` and `uncovered`.
 
 ## Insomnia
 
