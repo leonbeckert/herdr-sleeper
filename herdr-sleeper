@@ -10234,13 +10234,13 @@ def cmd_ask_inbox(args: argparse.Namespace) -> int:
         rows, problems = rows_everywhere(rows, False)
         coadmin = sum(1 for r in rows if ask_recipient(r) == COADMIN and r.get("state") == "open")
         rows = [r for r in rows if ask_recipient(r) != COADMIN]   # the co-admin's: not the owner's inbox (B-649)
-        if coadmin:
-            problems = [*problems, f"(not shown: {coadmin} open for the co-admin, `herdr-sleeper ask --inbox --to "
-                                   "coadmin`)"]
         tty = sys.stdout.isatty()
         size = shutil.get_terminal_size((100, 30))
-        print(("\033[H\033[2J" if tty else "") + "\n".join(inbox_lines(rows, problems, size.columns, tty)),
-              flush=True)
+        lines = inbox_lines(rows, problems, size.columns, tty)
+        if coadmin:   # information, not a fault: no UNREACHABLE, no exit 3
+            lines.append(fit_to(f"Not shown: {coadmin} open for the co-admin (`herdr-sleeper ask --inbox --to "
+                                "coadmin`).", max(20, size.columns)))
+        print(("\033[H\033[2J" if tty else "") + "\n".join(lines), flush=True)
         if not tty:
             return 3 if problems else 0
         try:
@@ -11562,6 +11562,14 @@ def _rule_phrase(match: re.Match[str]) -> str:
     return " ".join(RULE_PHRASE_RE.sub(" ", match.group(0).lower()).split())[:40] or "?"
 
 
+def wait_text(text: str) -> str:
+    """A reply as the wait classifiers read it: code blocks, `>` quote and callout lines and inline quotes
+    ("…") gone. waits_rule and wait_needs share it, so both look at the same tail (codex-review 01a2c304)."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"(?m)^[ \t]*>.*$", "", text)   # quoted lines, also those right under a line of prose
+    return INLINE_QUOTE_RE.sub(" ", text)
+
+
 def waits_rule(text: str) -> tuple[str, str | None]:
     """(question, todo or none, the rule that decided it), from the end of a reply: a step for the owner
     in the last three paragraphs (a command he is to run often sits alone after the request), a question
@@ -11569,9 +11577,7 @@ def waits_rule(text: str) -> tuple[str, str | None]:
     does a `?` that only ends a heading or a bold label. The rule is `todo:<phrase>`, `todo:waiting on
     you`, `question:<phrase>`, `question:?end` (the tail ends in a `?`) or `question:?line` (a line
     of it does); None for none."""
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
-    text = re.sub(r"(?m)^[ \t]*>.*$", "", text)   # quoted lines, also those right under a line of prose
-    text = INLINE_QUOTE_RE.sub(" ", text)
+    text = wait_text(text)
     paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
     todo = "\n".join(paras[-3:])
     hit = WAIT_TODO_RE.search(todo)
@@ -11689,7 +11695,7 @@ def named_ask_ids(reply: str, asks: dict) -> set[str]:
 
 COADMIN_BEFORE_RE = re.compile(r"(?i)co-?admin[\s`*_]*$")
 # B-649: a paragraph addressed to the co-admin starts with "Co-admin:" (also bold, quoted, listed or "@co-admin,")
-COADMIN_ADDRESS_RE = re.compile(r"(?i)^[\s>*_\-]*@?co-?admin\b[*_]*\s*[:,]")
+COADMIN_ADDRESS_RE = re.compile(r"(?i)^[\s*_\-]*@?co-?admin\b[*_]*\s*[:,]")   # a quote (>) is gone by then
 
 
 def named_ask_recipients(reply: str, asks: dict) -> dict[str, str]:
@@ -11719,7 +11725,7 @@ def wait_needs(text: str) -> set[str]:
     that only the whole tail shows stays the owner's. Empty for a reply that does not wait."""
     if waits_rule(text)[0] not in ("question", "todo"):
         return set()
-    tail = [p for p in re.split(r"\n\s*\n", text) if p.strip()][-3:]
+    tail = [p for p in re.split(r"\n\s*\n", wait_text(text)) if p.strip()][-3:]
     co = [p for p in tail if COADMIN_ADDRESS_RE.match(p)]
     if not co:
         return {OWNER}
@@ -12016,7 +12022,8 @@ def cmd_turn_ends(args: argparse.Namespace) -> int:
                     else:
                         rows.append(r)
     waits = [r for r in rows if r.get("waits") in ("question", "todo")]
-    unasked = [r for r in waits if r.get("covering_asks", r.get("open_asks")) == 0
+    unasked = [r for r in waits if (bool(r["uncovered"]) if r.get("uncovered") is not None   # per recipient (B-649)
+                                    else r.get("covering_asks", r.get("open_asks")) == 0)
                and not r.get("stop_hook_active")]   # not a continuation; rows before v0.1.50 count any open ask
     by_origin: dict[str, dict[str, int]] = {}
     for r in rows:

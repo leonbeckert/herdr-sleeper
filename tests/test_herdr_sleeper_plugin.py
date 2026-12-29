@@ -14855,3 +14855,24 @@ def test_an_unknown_named_ask_covers_only_the_recipient_it_is_named_for(state: P
     by: dict = {}
     sleeper.open_asks_quiet(UUID, "a", "w1:p1", "term-1", 1.0, "Still waiting on you: co-admin ask 9f9f9f9f.", by)
     assert by == {"coadmin": 1}
+
+
+@pytest.mark.parametrize(("reply", "needs"), [
+    # a quoted or code line is not an address (codex-review 01a2c304)
+    ("> Co-admin: runner ready.\nPlease approve the infrastructure grant.", {"owner"}),
+    ("Co-admin: please decide on the shared runner.\n\n```\nCo-admin: x\n```", {"coadmin"}),
+])
+def test_wait_needs_reads_the_reply_as_waits_rule_does(reply: str, needs: set[str]) -> None:
+    assert sleeper.wait_needs(reply) == needs
+
+
+def test_turn_ends_counts_a_wait_whose_ask_is_for_someone_else(state: Path) -> None:
+    rows = [{"v": sleeper.TURN_SCHEMA, "at": dt.datetime.now().isoformat(timespec="seconds"), "origin": "owner",
+             "waits": "todo", "covering_asks": 1, "uncovered": ["owner"], "name": "x"}]
+    sleeper.ensure_state_dir()
+    sleeper.TURN_ENDS.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    import io
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        sleeper.cmd_turn_ends(types.SimpleNamespace(hours=24, json=True))
+    assert json.loads(out.getvalue())["by_origin"]["owner"]["without_ask"] == 1
