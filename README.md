@@ -267,7 +267,7 @@ loops. An npm/bun install shows only its runtime to `lsof`, so it is never
 restarted. With claude-account's launcher (see "Subscription slots") a session
 on another slot than the active one is restarted the same way, already
 2 minutes after it went idle; event `restarted` with `kind` `account`),
-`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs`, `limit_monitor` and `limit_blocker_notify` (see "Subscription slots"), `codex_stuck` (see "A Codex pane stuck after its turn"),
+`wake_refuse_from` (see Messages below), `never_show` (see the search's view tab), `answer_dialogs`, `limit_monitor` and `limit_blocker_notify` (see "Subscription slots"), `mail_held_notify` (see "Why mail waits"), `codex_stuck` (see "A Codex pane stuck after its turn"),
 `auto_resume`, `auto_resume_max_age` and `auto_resume_exclude` (see "Auto-resume after a network or API error"), `ask_gate` (default on; see "Turn-end count and ask gate"), `ask_mirror` (default on: open asks on the owner's phone through moshi-hook), `dry_run` (the watcher and `scan` log `would sleep (dry run)` once per idle stretch
 instead of sleeping), `watcher` (`"plugin"`, the default: hooks spawn and
 heal the watcher; `"external"`: a service manager runs
@@ -371,7 +371,20 @@ reason changes or after 30 minutes). For a `status …` hold it adds
 `herdr_rule`, the detection rule Herdr's status comes from (`herdr agent
 explain --json`, read-only; only the rule's id, state, region and priority
 are kept, never the screen preview). Bodies and draft text never appear in
-any of these. The watcher's mail flush runs even when the sleep part of a
+any of these.
+
+*v0.1.93 (B-650):* a hold is also told to someone. Once the oldest queued
+message has waited 2 hours, the watcher sends one notice per held incident
+(until the mailbox is empty again) to that message's sender, when the sender
+is a session here or a `machine/name`, and to `mail_held_notify` (both minis:
+the unblocker), since a sender can be a job. The notice names the reason and
+what to do, never a body. Mail for a session that has no sleep row and no
+live agent here, held for that reason 7 days, is set aside in
+`mailbox/<session>/dead-<time>/` (kept, never typed in), with one bounce to
+each sender that is a session and one line to `mail_held_notify`. Claude's
+`/usage` (Settings) panel and the other slash-command panels left open show
+their command on the prompt line: the hold names the panel ("Esc in the
+pane closes it") instead of calling it a draft. The watcher's mail flush runs even when the sleep part of a
 tick failed, and a malformed mailbox file is moved aside to `*.damaged` like
 an unreadable one, so it cannot hold up other mailboxes. The
 sender name is self-declared, so the audit trail is only as good as that.
@@ -1636,7 +1649,11 @@ introduces are marked.
    (dropped only after two *consecutive* sightings with a real process, or
    when the pane runs a different session; `asleep` once verifiably gone;
    `displaced` when our own wake put another session there — by hand
-   only). A record is never deleted because its pane vanished; the manual
+   only, with two exceptions since *v0.1.93*, B-650: the row tells
+   `mail_held_notify` at once with the manual line, and when the session
+   in its pane is empty (no transcript, idle, an empty composer) for 10
+   minutes, the watcher stops it and resumes the displaced session in
+   place, once per row). A record is never deleted because its pane vanished; the manual
    resume command is printed instead. A pane that moved (new pane id, same
    `terminal_id`) is followed.
 4. *v0.1.1:* pane identity. Herdr re-allocates every terminal id when it

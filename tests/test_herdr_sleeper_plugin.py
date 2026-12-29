@@ -645,7 +645,7 @@ def test_load_config_precedence(state: Path, monkeypatch: pytest.MonkeyPatch) ->
                       "poll_seconds": 60, "notify": True, "wake_on_focus": True, "dry_run": False,
                       "watcher": "plugin", "max_live": 0, "pressure_idle_hours": 0.5, "wake_refuse_from": [], "never_show": [],
                       "restart_outdated": False, "machine": "", "machine_aliases": [],
-                      "answer_dialogs": True, "limit_monitor": "", "limit_blocker_notify": "", "codex_stuck": True, "auto_resume": True,
+                      "answer_dialogs": True, "limit_monitor": "", "limit_blocker_notify": "", "mail_held_notify": "", "codex_stuck": True, "auto_resume": True,
                       "auto_resume_max_age_hours": 24.0, "auto_resume_exclude": [], "ask_gate": True,
                       "ask_mirror": True, "mail_only": False, "untrusted": [], "spool_to": [], "spool_from": [],
                       "spool_allow": [], "spool_accept": [], "spool_banner": ""}
@@ -5386,7 +5386,7 @@ def test_mail_flush_runs_when_the_sleep_pass_fails(fake: FakeHerdr, monkeypatch:
     assert deliver(monkeypatch, "a") == 3
     fake.agents[0]["agent_status"] = "idle"
 
-    def broken(agents: list[dict]) -> None:
+    def broken(agents: list[dict], act: bool = True) -> None:
         raise RuntimeError("reconcile bug")
     monkeypatch.setattr(sleeper, "reconcile", broken)
     with pytest.raises(RuntimeError, match="reconcile bug"):
@@ -6163,7 +6163,7 @@ def test_limit_restart_in_a_pane_with_a_displaced_row(fake: FakeHerdr, tmp_path:
     ctx = limit_setup(fake, tmp_path, monkeypatch, LIMIT_MENU,
                       usage={"b": {"seven_day": {"used_percentage": 20, "resets_at": 2e9}}})
     monkeypatch.setattr(sleeper, "pane_at_shell", lambda pane: True)
-    monkeypatch.setattr(sleeper, "reconcile", lambda agents: None)   # not what this test is about
+    monkeypatch.setattr(sleeper, "reconcile", lambda agents, act=True: None)   # not what this test is about
     clock = {"t": 1_000_000.0}
     monkeypatch.setattr(sleeper.time, "time", lambda: clock["t"])
     sleeper.watch_tick({}, sleeper.DEFAULTS)
@@ -14506,3 +14506,221 @@ def test_a_reply_since_the_last_tick_stops_the_limit_reset_note_in_the_same_tick
     sleeper.remind_limited(fake.agents, sleeper.DEFAULTS, ctx["clock"]["t"])
     assert UUID not in sleeper.read_limited()["sessions"]
     assert [e["why"] for e in inline_events("limit-session-over")] == ["a reply followed"]
+
+
+# ------------------------------------------------- B-650: held mail and displaced sessions tell someone
+
+UNBLOCKER = "macmini-prd-muc-02/unblocker"
+
+
+def b650_setup(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    sleeper.CONFIG_FILE.write_text(f'mail_held_notify = "{UNBLOCKER}"\nexclude = []\n')
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(sleeper, "send_note", lambda target, body: notes.append((target, body)))
+    return notes
+
+
+def orc_agent(fake: FakeHerdr) -> dict[str, Any]:
+    return {**fake.agents[0], "pane_id": "w1:p9", "name": "orc", "agent_session": {"value": "orc-session"}}
+
+
+def test_mail_held_two_hours_tells_the_sender_and_the_unblocker_once(fake: FakeHerdr,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    notes = b650_setup(monkeypatch)
+    monkeypatch.setattr(sleeper, "herdr_matched_rule", lambda pane: None)
+    fake.agents.append(orc_agent(fake))
+    fake.agents[0]["agent_status"] = "working"
+    assert deliver(monkeypatch, "a", body="the secret plan", sender="orc") == 3
+    t0 = time.time()
+    sleeper.flush_mail(fake.agents, now=t0 + 3600)
+    assert notes == []                                              # not before two hours
+    sleeper.flush_mail(fake.agents, now=t0 + 7300)
+    sleeper.flush_mail(fake.agents, now=t0 + 9000)
+    assert [t for t, _ in notes] == ["orc", UNBLOCKER]              # once, to both
+    body = notes[0][1]
+    assert "1 message(s) for a" in body and "status working" in body and "secret" not in body
+    fake.agents[0]["agent_status"] = "idle"                         # another reason: the same incident
+    fake.screen = CLAUDE_SCREEN.format(composer="a draft")
+    sleeper.flush_mail(fake.agents, now=t0 + 9100)
+    assert len(notes) == 2 and held()["reason"].startswith("composer draft")
+    fake.screen = CLAUDE_SCREEN.format(composer="")                # it goes in: the incident is over
+    sleeper.flush_mail(fake.agents, now=t0 + 9200)
+    assert sleeper.pending_mail(UUID) == [] and held() is None
+    fake.agents[0]["agent_status"] = "working"                      # a new incident tells again, a job no
+    assert deliver(monkeypatch, "a", sender="standing-tick") == 3
+    sleeper.flush_mail(fake.agents, now=time.time() + 7300)
+    assert [t for t, _ in notes[2:]] == [UNBLOCKER]
+    assert any(e["event"] == "mail-held-notice" for e in map(json.loads, sleeper.EVENTS.read_text().splitlines()))
+
+
+def test_an_open_usage_panel_is_named_not_counted_as_a_draft() -> None:
+    state, detail = sleeper.composer_state(CLAUDE_SCREEN.format(composer="/usage"))
+    assert state == "draft" and "/usage panel is open" in detail and "Esc" in detail
+    assert sleeper.held_hint(f"composer draft: {detail}").startswith("Esc in its pane")
+    state, detail = sleeper.composer_state(CLAUDE_SCREEN.format(composer="/usage of the api"))
+    assert state == "draft" and detail.endswith("chars") and "usage" not in detail
+
+
+def test_mail_for_a_session_gone_a_week_is_set_aside_with_one_bounce(fake: FakeHerdr,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    notes = b650_setup(monkeypatch)
+    fake.agents[0]["agent_status"] = "working"
+    assert deliver(monkeypatch, "a", sender="orc", msg_id="m1") == 3
+    assert deliver(monkeypatch, "a", sender="standing-tick", msg_id="m2") == 3
+    others = [orc_agent(fake)]                                      # the target is gone, its sender is not
+    t0 = time.time()
+    sleeper.flush_mail(others, now=t0 + 60)
+    assert held()["reason"] == sleeper.NO_LIVE_AGENT
+    sleeper.flush_mail(others, now=t0 + 6 * 86400)
+    assert len(sleeper.pending_mail(UUID)) == 2                     # the 2 h notice went, nothing set aside yet
+    notes.clear()
+    sleeper.flush_mail(others, now=t0 + 7 * 86400 + 120)
+    assert sleeper.pending_mail(UUID) == [] and held() is None
+    (aside,) = (sleeper.MAILBOX / UUID).glob("dead-*")
+    assert sorted(p.name.split("-", 1)[1] for p in aside.glob("*.json")) == ["m1.json", "m2.json"]
+    assert [t for t, _ in notes] == ["orc", UNBLOCKER]              # one bounce to the session, a job gets none
+    assert "m1" in notes[0][1] and "m2" not in notes[0][1] and "7 days" in notes[0][1]
+    sleeper.flush_mail(others, now=t0 + 8 * 86400)
+    assert len(notes) == 2
+
+
+def test_a_session_asleep_a_week_keeps_its_mail(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    slept_entry(fake)
+    with sleeper.mailbox_lock(UUID):
+        sleeper.queue_message(UUID, "orc", "while it sleeps", None)
+    sleeper.flush_mail([], now=time.time() + 60)
+    sleeper.flush_mail([], now=time.time() + 30 * 86400)           # a sleep row: asleep, not gone
+    assert sleeper.pending_mail(UUID) and not list((sleeper.MAILBOX / UUID).glob("dead-*"))
+
+
+def test_a_displaced_row_tells_at_once_and_an_empty_session_gives_way(fake: FakeHerdr,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    notes = b650_setup(monkeypatch)
+    entry = slept_entry(fake)
+    fake.start_uuid = "fresh-uuid"
+    assert not sleeper.wake_entry(entry)
+    sleeper.merge_snapshot(fake.agents)
+    sleeper.reconcile(fake.agents)
+    assert journal()["w1:p1"]["phase"] == "displaced"
+    sleeper.reconcile(fake.agents)
+    (note,) = notes                                                 # at once, and once
+    assert note[0] == UNBLOCKER and "is displaced" in note[1] and "--resume " + UUID in note[1]
+    # the session in the pane is empty: no transcript, idle, nothing typed, not focused; ours has one
+    fake.agents[0]["agent_status"] = "idle"
+    fake.agents[0]["focused"] = False
+    fake.screen = CLAUDE_SCREEN.format(composer="")
+    monkeypatch.setattr(sleeper, "transcript_for", lambda uuid: None if uuid == "fresh-uuid" else Path("/t.jsonl"))
+    monkeypatch.setattr(sleeper, "uuid_live_elsewhere", lambda uuid, except_pane=None, cwd=None: None)
+    killed: list[int] = []
+    alive = {"yes": True}
+    monkeypatch.setattr(sleeper, "agent_process",
+                        lambda pane, kind: (True, ["--resume", "x"], 4242) if alive["yes"] else (False, None, None))
+    monkeypatch.setattr(sleeper.os, "kill", lambda pid, sig: killed.append(pid) or alive.update(yes=False))
+    monkeypatch.setattr(sleeper, "pane_at_shell", lambda pane: True)
+    monkeypatch.setattr(sleeper.time, "sleep", lambda s: None)
+    sleeper.reconcile(fake.agents)
+    assert killed == [] and len(notes) == 1                         # not within the grace
+    monkeypatch.setattr(sleeper, "DISPLACED_RECOVER_GRACE", 0)
+    fake.start_uuid = UUID
+    sleeper.reconcile(fake.agents)
+    assert killed == [4242]
+    start = [c for c in fake.calls if c[:2] == ("agent", "start")][-1]
+    assert start[-2:] == ("--resume", UUID) and "w1:p1" in start
+    assert "runs again" in notes[-1][1] and journal()["w1:p1"]["recover_tried"]
+    sleeper.reconcile(fake.agents)
+    assert killed == [4242]                                         # once per row
+
+
+def test_a_displaced_row_whose_pane_holds_a_conversation_stays_by_hand(fake: FakeHerdr,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    entry = slept_entry(fake)
+    fake.start_uuid = "fresh-uuid"
+    assert not sleeper.wake_entry(entry)
+    sleeper.merge_snapshot(fake.agents)
+    sleeper.reconcile(fake.agents)
+    monkeypatch.setattr(sleeper, "DISPLACED_RECOVER_GRACE", 0)
+    fake.agents[0]["agent_status"] = "idle"
+    fake.screen = CLAUDE_SCREEN.format(composer="")
+    monkeypatch.setattr(sleeper, "transcript_for", lambda uuid: Path("/t.jsonl"))   # both have one
+    monkeypatch.setattr(sleeper.os, "kill", lambda pid, sig: pytest.fail("killed a session with a conversation"))
+    sleeper.reconcile(fake.agents)
+    assert "recover_tried" not in journal()["w1:p1"]
+
+
+def displaced_with_an_empty_session(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    entry = slept_entry(fake)
+    fake.start_uuid = "fresh-uuid"
+    assert not sleeper.wake_entry(entry)
+    sleeper.merge_snapshot(fake.agents)
+    sleeper.reconcile(fake.agents)
+    fake.agents[0]["agent_status"] = "idle"
+    fake.agents[0]["focused"] = False
+    fake.screen = CLAUDE_SCREEN.format(composer="")
+    monkeypatch.setattr(sleeper, "transcript_for", lambda uuid: None if uuid == "fresh-uuid" else Path("/t.jsonl"))
+    monkeypatch.setattr(sleeper, "uuid_live_elsewhere", lambda uuid, except_pane=None, cwd=None: None)
+    monkeypatch.setattr(sleeper, "agent_process", lambda pane, kind: (True, ["--resume", "x"], 4242))
+    killed: list[int] = []
+    monkeypatch.setattr(sleeper.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(sleeper, "DISPLACED_RECOVER_GRACE", 0)
+    return killed
+
+
+def test_a_dry_run_never_recovers_a_displaced_row(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    killed = displaced_with_an_empty_session(fake, monkeypatch)
+    for _ in range(3):
+        sleeper.reconcile(fake.agents, act=False)
+    assert killed == [] and "recover_tried" not in journal()["w1:p1"]
+
+
+def test_only_the_session_the_wake_left_gives_way(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    killed = displaced_with_an_empty_session(fake, monkeypatch)
+    fake.agents[0]["agent_session"] = {"value": "someone-else"}     # not wake_got
+    monkeypatch.setattr(sleeper, "transcript_for", lambda uuid: None if uuid == "someone-else" else Path("/t.jsonl"))
+    for _ in range(3):
+        sleeper.reconcile(fake.agents)
+    assert killed == []
+
+
+def test_the_quiet_stretch_restarts_when_the_pane_changes(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    killed = displaced_with_an_empty_session(fake, monkeypatch)
+    monkeypatch.setattr(sleeper, "DISPLACED_RECOVER_GRACE", 600)
+    sleeper.reconcile(fake.agents)
+    since = journal()["w1:p1"]["recover_candidate"]["since"]
+    fake.agents[0]["agent_status"] = "working"                      # someone used it: the candidate goes
+    sleeper.reconcile(fake.agents)
+    assert "recover_candidate" not in journal()["w1:p1"]
+    fake.agents[0]["agent_status"] = "idle"
+    sleeper.reconcile(fake.agents)
+    assert journal()["w1:p1"]["recover_candidate"]["since"] >= since and killed == []
+
+
+def test_a_copied_sessions_mail_is_not_set_aside(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    fake.agents[0]["agent_status"] = "working"
+    assert deliver(monkeypatch, "a", sender="orc") == 3
+    monkeypatch.setattr(sleeper, "carried_to", lambda uuid, carried=None: "the-copy")
+    t0 = time.time()
+    sleeper.flush_mail([], now=t0 + 60)
+    sleeper.flush_mail([], now=t0 + 8 * 86400)
+    assert len(sleeper.pending_mail(UUID)) == 1
+
+
+def test_a_focused_pane_never_gives_way(fake: FakeHerdr, monkeypatch: pytest.MonkeyPatch) -> None:
+    b650_setup(monkeypatch)
+    killed = displaced_with_an_empty_session(fake, monkeypatch)
+    for focus in (True, None):
+        fake.agents[0]["focused"] = focus
+        if focus is None:
+            fake.agents[0].pop("focused")
+        for _ in range(3):
+            sleeper.reconcile(fake.agents)
+        assert killed == [] and "recover_candidate" not in journal()["w1:p1"]
+    fake.agents[0]["focused"] = False
+    sleeper.reconcile(fake.agents)
+    sleeper.reconcile(fake.agents)
+    assert killed == [4242]

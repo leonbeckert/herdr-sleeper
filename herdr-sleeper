@@ -164,7 +164,7 @@ except ImportError:  # herdr's plugin commands may run under the system python3 
     tomllib = None
 
 PLUGIN_ID = "djbclark.herdr-sleeper"
-PLUGIN_VERSION = "0.1.92"  # keep equal to herdr-plugin.toml
+PLUGIN_VERSION = "0.1.93"  # keep equal to herdr-plugin.toml
 SELF = Path(__file__).resolve()
 
 # ------------------------------------------------------------------ locations
@@ -267,6 +267,7 @@ DEFAULTS = {
     "answer_dialogs": True,      # answer Claude's limit menu (option 1) and known one-time dialogs
     "limit_monitor": "",         # session told when every account slot is at its limit (mbp/dev-mini-setup)
     "limit_blocker_notify": "",  # session told once per incident when a session at its weekly limit can't be moved
+    "mail_held_notify": "",      # session told of mail held 2 h, of a displaced session and of set-aside mail (B-650)
     "codex_stuck": True,         # report Codex panes held by a menu or the usage limit; continue after the reset
     "auto_resume": True,         # continue claude turns that died on a network or API error, once the API answers
     "auto_resume_max_age_hours": 24.0,  # older errors are left alone (TOML: auto_resume_max_age = "24h")
@@ -825,7 +826,7 @@ def load_config() -> tuple[dict, dict[str, str]]:
         old, sep, new = a.partition("=")
         if not sep or not MACHINE_RE.fullmatch(old) or not MACHINE_RE.fullmatch(new) or old == new:
             raise ConfigError(f'machine_aliases entry {a!r} must be "old=new", two different labels like dev1')
-    for key in ("limit_monitor", "limit_blocker_notify"):
+    for key in ("limit_monitor", "limit_blocker_notify", "mail_held_notify"):
         monitor = values[key]
         if not isinstance(monitor, str) or (monitor and not REMOTE_TARGET_RE.fullmatch(monitor.replace("/", ":", 1))):
             raise ConfigError(f"{key} must be a session name or machine/name, like mbp/dev-mini-setup")
@@ -1311,6 +1312,10 @@ def is_box_top(line: str) -> bool:
     return is_rule(text) or (text.startswith("───") and text.endswith("─"))
 
 
+CLAUDE_PANEL_RE = re.compile(r"/(?:usage|status|config|settings|stats|cost|context|help|model|mcp|agents|permissions"
+                             r"|memory|doctor|hooks)")
+
+
 def composer_state(screen: str | None) -> tuple[str, str]:
     """('empty' | 'draft' | 'unknown', detail) judged from the pane screen, failing closed.
 
@@ -1334,6 +1339,10 @@ def composer_state(screen: str | None) -> tuple[str, str]:
             typed = typed_text(raw[idx]).strip()
             if typed.startswith(PROMPT_GLYPHS):
                 typed = typed[1:].strip()
+            if CLAUDE_PANEL_RE.fullmatch(typed):
+                # Claude's /usage (Settings) panel left open shows its command on the prompt line: no draft, and
+                # Esc closes it (mini2 automation, 2026-12-27: 4.5 h of mail held as "a draft, 6 chars"; B-650)
+                return "draft", f"Claude's {typed} panel is open (Esc in the pane closes it)"
             if typed:
                 return "draft", f"text on the prompt line (a draft or an open question menu), {len(typed)} chars"
             rest = lines[idx + 1:]
@@ -3434,7 +3443,7 @@ def note_mail_hold(uuid: str, reason: str, now: float | None = None) -> dict:
     old = read_mail_hold(uuid) or {}
     same = isinstance(old.get("reason"), str) and reason_key(old["reason"]) == reason_key(reason)
     since = old.get("since") if same and isinstance(old.get("since"), (int, float)) else now
-    rec = {k: v for k, v in old.items() if k in ("evented_reason", "evented_at")}
+    rec = {k: v for k, v in old.items() if k in ("evented_reason", "evented_at", "noticed_at")}
     rec.update(reason=reason, since=since, checked=now)
     try:
         write_mail_hold(uuid, rec)
@@ -3493,6 +3502,128 @@ def escalate_mail_hold(uuid: str, name: str, pane: str | None, hold: dict, now: 
         say(f"WARN could not record why mail for {uuid} waits: {exc}")
     event("mail-held", to=name, pane=pane, uuid=uuid, queued=len(pending), oldest_age_s=int(oldest),
           reason=reason, **({"herdr_rule": rule} if rule else {}))
+
+
+MAIL_HELD_NOTICE_SECONDS = 2 * 3600  # B-650: mail held this long tells its sender and mail_held_notify, once per incident
+MAIL_DEAD_SECONDS = 7 * 86400        # ... mail for a session no agent has run here this long is set aside, one bounce
+DEAD_LETTER_PREFIX = "dead-"         # <mailbox>/dead-<time>/: set-aside mail of a gone session, never deleted
+
+
+def mail_senders(paths: list[Path]) -> list[tuple[str, str]]:
+    """(sender, msg id) of each readable queued message, oldest first. Never the body."""
+    out: list[tuple[str, str]] = []
+    for path in paths:
+        with contextlib.suppress(OSError, ValueError):
+            msg = json.loads(path.read_text())
+            if isinstance(msg, dict) and isinstance(msg.get("from"), str):
+                out.append((msg["from"], str(msg.get("id") or path.stem.split("-", 1)[-1])))
+    return out
+
+
+def reachable_sender(sender: str, agents: list[dict]) -> bool:
+    """Whether a notice to this sender can reach a session: a `machine/name` from elsewhere, or a name a
+    session here goes by (live or asleep). A job (standing-tick, tab-mover, ci-watcher) is no session."""
+    if not sender or sender == SLEEPER_SENDER or not REMOTE_TARGET_RE.fullmatch(sender.replace("/", ":", 1)):
+        return False
+    if "/" in sender:
+        return True
+    names = {a.get("name") for a in agents if a.get("agent") and a.get("name")}
+    with contextlib.suppress(SleeperError):
+        names |= {wake_name(e) for e in read_json(JOURNAL).values() if valid_entry(e)}
+    return sender in names
+
+
+def held_hint(reason: str) -> str:
+    """What to do about a hold, for the notice: by its reason, never by a message."""
+    if reason.startswith(NO_LIVE_AGENT + ": displaced"):
+        return "its pane runs another session; `herdr-sleeper list` there shows the resume line"
+    if reason == NO_LIVE_AGENT:
+        return (f"no session runs it on this machine; after {MAIL_DEAD_SECONDS // 86400} days its mail is set "
+                "aside, with one bounce to each sender")
+    if reason.startswith(NO_LIVE_AGENT):
+        return "it sleeps, and only a `deliver` or `herdr-sleeper wake` wakes it"
+    if "panel is open" in reason:
+        return "Esc in its pane closes the panel; the mail goes in at the next tick"
+    if reason.startswith("composer"):
+        return "look at its pane: a draft, an open menu or an open panel keeps mail out (Esc closes a panel)"
+    if reason.startswith("status "):
+        return "Herdr does not see it idle; `herdr agent explain <pane>` shows why"
+    return "look at its pane"
+
+
+def mail_notify_target() -> str:
+    """config mail_held_notify, or "" (also under a broken config: nothing is sent then)."""
+    try:
+        return str(load_config()[0].get("mail_held_notify") or "")
+    except SleeperError:
+        return ""
+
+
+def notice_mail_hold(uuid: str, name: str, pane: str | None, hold: dict, agents: list[dict],
+                     now: float | None = None) -> None:
+    """B-650: once mail waited MAIL_HELD_NOTICE_SECONDS, one notice per held incident (until the mailbox
+    empties) to the oldest message's sender, when that is a session, and to mail_held_notify: a sender
+    can be a job (automation's 27 h, 2026-12-21, came from standing-tick). Reasons and ids, never a
+    body. Caller holds the mailbox lock."""
+    now = time.time() if now is None else now
+    pending = pending_mail(uuid)
+    oldest = mail_age(pending[0], now) if pending else None
+    if oldest is None or oldest < MAIL_HELD_NOTICE_SECONDS or hold.get("noticed_at"):
+        return
+    senders = mail_senders(pending)
+    first = senders[0][0] if senders else ""
+    targets = [first] if reachable_sender(first, agents) else []
+    unblocker = mail_notify_target()
+    if unblocker and unblocker not in targets:
+        targets.append(unblocker)
+    hold["noticed_at"] = now
+    try:
+        write_mail_hold(uuid, hold)
+    except OSError as exc:
+        say(f"WARN could not record the held-mail notice for {uuid}: {exc}")
+        return  # unrecorded, it would repeat every tick
+    body = (f"{this_machine()}: {len(pending)} message(s) for {name} (pane {pane or '-'}, session {uuid[:8]}) "
+            f"waited {oldest / 3600:.1f} h and are still held: {hold['reason']}. {held_hint(hold['reason'])}. "
+            f"Oldest from {first or 'unknown'}. One notice per held incident (herdr-sleeper, B-650).")
+    event("mail-held-notice", to=name, pane=pane, uuid=uuid, queued=len(pending), oldest_age_s=int(oldest),
+          reason=hold["reason"], notified=targets)
+    for target in targets:
+        send_note(target, body)
+
+
+def dead_letter(uuid: str, hold: dict, agents: list[dict], now: float) -> int:
+    """B-650: set the queued mail of a session no agent ran here for MAIL_DEAD_SECONDS aside in
+    <mailbox>/dead-<time>/ (kept, never typed in), with one bounce to each sender that is a session and
+    one line to mail_held_notify. Returns how many were set aside. Caller holds the mailbox lock."""
+    pending = pending_mail(uuid)
+    if not pending:
+        return 0
+    senders = mail_senders(pending)
+    aside = MAILBOX / uuid / f"{DEAD_LETTER_PREFIX}{dt.datetime.fromtimestamp(now).strftime('%Y%m%dT%H%M%S')}"
+    aside.mkdir(mode=0o700, exist_ok=True)
+    for path in pending:
+        os.replace(path, aside / path.name)
+    clear_mail_hold(uuid)
+    days = int((now - float(hold.get("since") or now)) // 86400)
+    by_sender: dict[str, list[str]] = {}
+    for sender, msg_id in senders:
+        by_sender.setdefault(sender, []).append(msg_id)
+    bounced = [s for s in by_sender if reachable_sender(s, agents)]
+    unblocker = mail_notify_target()
+    event("mail-dead-lettered", uuid=uuid, queued=len(pending), days=days, folder=aside.name, bounced=bounced,
+          notified=unblocker or None)
+    say(f"mail for {uuid}: no session ran it here for {days} days; {len(pending)} message(s) set aside in {aside}")
+    machine = this_machine()
+    for sender in bounced:
+        ids = by_sender[sender]
+        send_note(sender, f"{machine}: {len(ids)} message(s) of yours to session {uuid[:8]} could not be delivered: "
+                          f"no session has run it here for {days} days. Kept, not typed in, in {aside} "
+                          f"({', '.join(ids[:5])}{' …' if len(ids) > 5 else ''}). (herdr-sleeper, B-650)")
+    if unblocker and unblocker not in bounced:
+        send_note(unblocker, f"{machine}: {len(pending)} message(s) to session {uuid[:8]}, which no session has run "
+                             f"here for {days} days, set aside in {aside}; bounced to "
+                             f"{', '.join(bounced) or 'nobody (no sender is a session)'}. (herdr-sleeper, B-650)")
+    return len(pending)
 
 
 def mail_summary(uuid: object, now: float | None = None) -> dict:
@@ -11952,7 +12083,13 @@ def flush_box(uuid: str, agents: list[dict], now: float | None) -> None:
         if not got:
             return  # a `deliver` is on it
         if target is None:
-            hold = note_mail_hold(uuid, f"status {live[0].get('agent_status')}" if live else absent_reason(uuid), now)
+            reason = f"status {live[0].get('agent_status')}" if live else absent_reason(uuid)
+            hold = note_mail_hold(uuid, reason, now)
+            at = time.time() if now is None else now
+            if (not live and reason == NO_LIVE_AGENT and at - float(hold.get("since") or at) >= MAIL_DEAD_SECONDS
+                    and carried_to(uuid) == uuid):  # a copied session's mail is carry_mail's, not dead
+                dead_letter(uuid, hold, agents, at)  # no row and no agent for a week: gone (B-650)
+                return
         else:
             try:
                 _sent, refusal = type_mail(target["pane_id"], uuid, name)
@@ -11964,13 +12101,15 @@ def flush_box(uuid: str, agents: list[dict], now: float | None) -> None:
             note_skip(target["pane_id"], f"mail waits: {refusal}")
             hold = note_mail_hold(uuid, refusal, now)
         escalate_mail_hold(uuid, name, shown["pane_id"] if shown else None, hold, now)
+        notice_mail_hold(uuid, name, shown["pane_id"] if shown else None, hold, agents, now)
 
 
 # --------------------------------------------------------------- reconcile
 
-def reconcile(agents: list[dict]) -> None:
+def reconcile(agents: list[dict], act: bool = True) -> None:
     """Settle `exit-requested` entries, displaced sessions, reused pane ids, and panes that moved;
-    re-claim a slept pane that a Herdr restart brought back with its stub running."""
+    re-claim a slept pane that a Herdr restart brought back with its stub running. `act` False (a dry
+    run) never stops or starts a session (recover_displaced)."""
     journal = read_json(JOURNAL)
     by_pane = {a["pane_id"]: a for a in agents if a.get("agent")}  # a listed pane with no agent is not live
     panes = {}
@@ -12139,8 +12278,150 @@ def reconcile(agents: list[dict]) -> None:
                     claim(pane, kind)
                     release(pane)
                     say(f"reconcile {pane}: dropped our resume command from the orphaned pane")
+    now = time.time()
+    for pane, entry in list(journal.items()):  # B-650: a displaced session says so at once, and an empty one goes
+        if not valid_entry(entry) or entry.get("phase") != "displaced" or is_orphan(pane, entry):
+            continue
+        if not entry.get("displaced_noticed"):
+            notice_displaced(pane, entry, now)
+            changed = True
+        try:
+            changed = recover_displaced(pane, entry, by_pane.get(pane), now, act) or changed
+        except Exception as exc:  # one row's recovery must not cost the journal its write
+            say(f"reconcile {pane}: recovery of displaced {entry['uuid']}: {type(exc).__name__}: {exc}")
     if changed:
         write_json(JOURNAL, journal)
+
+
+DISPLACED_RECOVER_GRACE = 600  # a displaced row's empty session must stay unchanged this long before the swap
+
+
+def notice_displaced(pane: str, entry: dict, now: float) -> None:
+    """B-650: a displaced row tells mail_held_notify at once, standing sessions included (automation sat
+    displaced 2.5 days from 2026-12-22 with 9 messages held and nobody told). Once per row."""
+    entry.update(displaced_noticed=now, displaced_at=entry.get("displaced_at") or now)
+    target = mail_notify_target()
+    name = wake_name(entry)
+    got = str(entry.get("wake_got") or "another session")
+    event("displaced-notice", pane=pane, name=name, uuid=entry["uuid"], by=got, notified=target or None)
+    if target:
+        send_note(target, f"{this_machine()}: {name} (pane {pane}, session {entry['uuid'][:8]}) is displaced: its wake "
+                          f"left session {got[:8]} in the pane, so it gets no mail and no wake. If that session "
+                          f"is empty (no transcript, idle, nothing typed), the sleeper resumes {name} in its place "
+                          f"after {DISPLACED_RECOVER_GRACE // 60} min; otherwise by hand: {manual_command(entry)} "
+                          "(herdr-sleeper, B-650)")
+
+
+def empty_session_in(pane: str, entry: dict, live: dict | None) -> tuple[str, object] | None:
+    """(session id, Herdr's state_change_seq) of the empty claude session our wake left in a displaced
+    row's pane, or None: it must be the one the wake got (wake_got), in the row's own terminal, idle, with
+    no transcript and an empty composer, and the displaced session must have a transcript to resume."""
+    if entry.get("kind") != "claude" or not live or live.get("agent") != "claude":
+        return None
+    other = (live.get("agent_session") or {}).get("value")
+    if not other or other == entry["uuid"] or other != entry.get("wake_got"):
+        return None
+    if identity(entry, live) != "same" or live.get("agent_status") not in SLEEPABLE_STATUSES:
+        return None
+    if live.get("focused") is not False:  # someone may be about to type there (unknown counts as focused)
+        return None
+    if transcript_for(str(other)) is not None or transcript_for(entry["uuid"]) is None:
+        return None  # the session there has a conversation, or ours has nothing to resume: by hand
+    if composer_state(herdr_screen(pane))[0] != "empty":
+        return None
+    return str(other), live.get("state_change_seq")
+
+
+def recover_displaced(pane: str, entry: dict, live: dict | None, now: float, act: bool = True) -> bool:
+    """B-650: resume a displaced claude session in its own pane when the session our wake left there is
+    empty (empty_session_in) and stayed so, unchanged, for DISPLACED_RECOVER_GRACE. Everything is checked
+    again under that session's mailbox lock right before the SIGTERM. Once per row; a failure is reported
+    with the manual line. Returns whether the row changed. Caller holds the global lock."""
+    uuid = entry["uuid"]
+    if entry.get("recover_tried"):
+        return False
+    seen = empty_session_in(pane, entry, live)
+    cand = entry.get("recover_candidate")
+    if seen is None:
+        return entry.pop("recover_candidate", None) is not None
+    other, seq = seen
+    if not (isinstance(cand, dict) and cand.get("uuid") == other and cand.get("seq") == seq
+            and isinstance(cand.get("since"), (int, float))):
+        entry["recover_candidate"] = {"uuid": other, "seq": seq, "since": now}  # the quiet stretch starts now
+        return True
+    if now - cand["since"] < DISPLACED_RECOVER_GRACE or not act:
+        return False
+    if entry.get("argv") is None:
+        return False
+    extra, _why = replayable_argv(entry["argv"])
+    argv = resume_argv("claude", uuid, extra) if extra is not None else None
+    if argv is None:
+        return False
+    try:
+        if uuid_live_elsewhere(uuid, except_pane=pane, cwd=entry.get("cwd")):
+            return False
+    except SleeperError:
+        return False
+    name = wake_name(entry)
+    failure = None
+    with mailbox_lock(other, wait=False) as free:
+        if not free:
+            return False  # a delivery to the session there is under way: it is not empty for long
+        fresh = next((a for a in list_agents() if a.get("pane_id") == pane), None)
+        again = empty_session_in(pane, entry, fresh)
+        present, _argv, pid = agent_process(pane, "claude")
+        if again != (other, seq) or pending_mail(other) or present is not True or not isinstance(pid, int):
+            entry.pop("recover_candidate", None)
+            return True
+        entry["recover_tried"] = now  # once: what fails from here goes by hand
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as exc:
+            failure = f"signal failed: {exc}"
+    deadline = time.monotonic() + EXIT_WAIT_SECONDS
+    while failure is None and time.monotonic() < deadline:
+        time.sleep(1)
+        if agent_process(pane, "claude")[0] is False and pane_at_shell(pane) is True:
+            break
+    else:
+        failure = failure or "the empty session did not exit"
+    got = None
+    if failure is None:
+        watch_account_dialog(pane)
+        try:
+            try:
+                result = herdr("agent", "start", name, "--kind", "claude", "--pane", pane, "--timeout",
+                               str(WAKE_TIMEOUT_MS), "--", *argv, timeout=WAKE_TIMEOUT_MS / 1000 + 30)
+            except SleeperError as exc:
+                if not started_blocked(exc):
+                    raise
+                result = {}
+            got = ((result.get("agent") or {}).get("agent_session") or {}).get("value")
+            for _ in range(WAKE_CONFIRM_SECONDS if got is None else 0):
+                time.sleep(1)
+                got = ((herdr("pane", "get", pane, check=False).get("pane") or {}).get("agent_session")
+                       or {}).get("value")
+                if got:
+                    break
+        except SleeperError as exc:
+            failure = f"start failed: {exc}"
+        if failure is None and got != uuid:
+            failure = f"the pane runs session {got} after the start"
+    target = mail_notify_target()
+    if failure:
+        event("displaced-recover-failed", pane=pane, name=name, uuid=uuid, empty=other, reason=failure)
+        say(f"WARN reconcile {pane}: resuming displaced {uuid} failed: {failure}; by hand: {manual_command(entry)}")
+        if target:
+            send_note(target, f"{this_machine()}: resuming the displaced {name} (pane {pane}) in place failed: "
+                              f"{failure}. By hand: {manual_command(entry)} (herdr-sleeper, B-650)")
+        return True
+    event("displaced-recovered", pane=pane, name=name, uuid=uuid, empty=other)
+    say(f"reconcile {pane}: the empty session {other} gave way; displaced {uuid} resumed in place")
+    if target:
+        send_note(target, f"{this_machine()}: the displaced {name} (pane {pane}) runs again: the empty session "
+                          f"{other[:8]} there was stopped and {name} resumed in place; its held mail goes in "
+                          "at the next tick (herdr-sleeper, B-650)")
+    return True
 
 
 # ---------------------------------------------------------------- watcher
@@ -15590,7 +15871,7 @@ def sleep_tick(clocks: dict[str, dict], config: dict, agents: list[dict]) -> Non
         except DamagedState as exc:
             say(f"WARN {exc}; damaged snapshot moved to {quarantine(SNAPSHOT)}")
         try:
-            reconcile(agents)
+            reconcile(agents, act=not config["dry_run"])
             journal = read_json(JOURNAL)
         except DamagedState as exc:
             say(f"WARN {exc}; damaged journal moved to {quarantine(JOURNAL)}")
@@ -16050,7 +16331,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     with locked():
         agents = list_agents()
         merge_snapshot(agents)
-        reconcile(agents)
+        reconcile(agents, act=not dry_run)
         journal = read_json(JOURNAL)
         clocks, now = load_clocks(), time.time()
         floor = resume_floor(now, create=False)  # the watcher's: scan never writes it, nor probes the API
